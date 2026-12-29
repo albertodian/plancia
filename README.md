@@ -55,11 +55,11 @@ This runs locally and uses no credit. Optionally, a model can title chats and ju
 
 ## Chat with Plancia
 
-The sidebar has a **Plancia** section above your projects, with a new chat and the saved ones. ⌘N starts a new chat from any tab.
+The sidebar holds your saved chats at the top and your work, by project, below. ⌘N starts a new chat from any tab.
 
 Write, or dictate with macOS dictation, what you want in plain words: *"on the shop, Claude designs the checkout, Codex connects the data, then Claude reviews it"*. Plancia prepares the task: title, project, repositories and who does what. You can change it by replying, start it, or keep it in *Da fare*. If the task is already on the board, it reuses that card.
 
-- **Projects** are sets of repositories, recognised by name. You can also pick one from the menu.
+- **Projects** are sets of repositories. *Nuovo progetto* in the sidebar lists the repositories found on your Mac: tick the ones you want and Plancia suggests a name. Right-click a project and choose *Modifica…* to change it.
 - **Workflows** are reusable chains. Describe one and give it a name: it is saved right away, and you can edit its steps on the spot. Load it again from the menu or by naming it in the chat.
 - **Everything on the card is editable:** request, project, steps and their order. *cambia* opens the manual editor, where you choose repositories. Without a model API key, this editor replaces the chat.
 

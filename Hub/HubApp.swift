@@ -660,6 +660,7 @@ struct Project: Identifiable, Codable, Equatable {
     var path: String = ""
     var icon: String?          // "sf:<simbolo>" oppure "file:<nome>" nella cartella icons; nil = automatica
     var repos: [String]?       // repository scelti a mano; nil = riconosciuti dal nome
+    var remotes: [String]?     // gli stessi su GitHub (owner/nome): valgono anche per cloni e copie di lavoro
 }
 
 enum TaskState: String, Codable, CaseIterable {
@@ -748,6 +749,7 @@ func dayKey(_ d: Date) -> String {
 // Tutto ciò che scrivi nella tab "La mia" sta in un solo file JSON locale.
 final class Store: ObservableObject {
     @Published var data = DataFile() { didSet { scheduleSave() } }
+    @Published var editing: ProjectEdit?    // finestra di un progetto, nuovo o esistente
     @Published var agentOpen = false        // al centro c'è la chat con Plancia, non la lavagna
     @Published var selectedProject: UUID?
     @Published var running = Set<UUID>()      // compiti in corso con Codex (non salvato)
@@ -4263,64 +4265,104 @@ struct AgentPage: View {
     }
 }
 
-// Nella barra laterale, sopra i progetti: nuova chat e chat salvate.
+// Nella barra laterale, sopra i lavori: nuova chat e chat salvate.
+struct NewChatRow: View {
+    @ObservedObject var agent: PlannerAgent
+    @EnvironmentObject var store: Store
+    var body: some View {
+        Button { agent.new() } label: {
+            SideRow(on: store.agentOpen && agent.chat.messages.isEmpty) {
+                Image(systemName: "square.and.pencil").font(.system(size: 13, weight: .medium)).foregroundColor(Theme.lime)
+            } title: {
+                Text("Nuova chat").fontWeight(.medium).foregroundColor(.white)
+            } trailing: { Text("⌘N").font(.system(size: 11)).foregroundColor(Color(white: 0.35)) }
+        }
+        .buttonStyle(.plain)
+        .help("Dillo a Plancia")
+    }
+}
+
 struct AgentSection: View {
     @ObservedObject var agent: PlannerAgent
     @EnvironmentObject var store: Store
+    @AppStorage("side.chats") private var closed = false
     @State private var all = false
     @State private var renaming: UUID?
     @State private var name = ""
+    @State private var over: UUID?
     @FocusState private var focus: Bool
 
-    private func row(_ c: PlannerAgent.Chat) -> some View {
-        let on = store.agentOpen && agent.chat.id == c.id
-        return Button { agent.show(c) } label: {
-            HStack(spacing: 8) {
-                if renaming == c.id {
-                    TextField("nome", text: $name).textFieldStyle(.plain).font(.system(size: 12.5)).focused($focus)
-                        .onSubmit { agent.rename(c, name); renaming = nil }
-                } else {
-                    Text(c.title).font(.system(size: 12.5)).foregroundColor(on ? .white : Color(white: 0.72)).lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if agent.thinking.contains(c.id) { ProgressView().controlSize(.mini) }
-                else if c.plan?.sent == true { Circle().fill(Theme.lime).frame(width: 5, height: 5).help("Avviata") }
+    private func when(_ d: Date) -> String {
+        let m = Int(Date().timeIntervalSince(d) / 60)
+        if m < 1 { return "ora" }
+        if m < 60 { return "\(m)m" }
+        if m < 1440 { return "\(m / 60)h" }
+        return "\(m / 1440)g"
+    }
+
+    // Lo stato di ciò che è nato dalla chat: al lavoro, fatto, oppure solo quando ne hai parlato.
+    @ViewBuilder private func state(_ c: PlannerAgent.Chat) -> some View {
+        let task = c.plan?.sent == true ? store.data.tasks.first(where: { $0.id == c.plan?.taskID }) : nil
+        if agent.thinking.contains(c.id) { ProgressView().controlSize(.mini) }
+        else if let t = task, store.live[t.id]?.isEmpty == false { Circle().fill(Theme.amber).frame(width: 6, height: 6).help("Al lavoro") }
+        else if let t = task, t.state == .done { Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundColor(Theme.lime).help("Fatto") }
+        else { Text(when(c.updated)).font(.system(size: 11)).foregroundColor(Color(white: 0.38)) }
+    }
+
+    private func start(_ c: PlannerAgent.Chat) {
+        name = c.title
+        renaming = c.id
+        DispatchQueue.main.async { focus = true }
+    }
+
+    @ViewBuilder private func actions(_ c: PlannerAgent.Chat) -> some View {
+        Button("Rinomina") { start(c) }
+        Divider()
+        Button("Elimina") { agent.delete(c) }
+    }
+
+    @ViewBuilder private func row(_ c: PlannerAgent.Chat) -> some View {
+        if renaming == c.id {
+            TextField("nome", text: $name).textFieldStyle(.plain).font(.system(size: 13)).focused($focus)
+                .padding(.horizontal, 10).frame(height: 32)
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border, lineWidth: 1).allowsHitTesting(false))
+                .onSubmit { agent.rename(c, name); renaming = nil }
+                .onExitCommand { renaming = nil }
+        } else {
+            Button { agent.show(c) } label: {
+                SideRow(on: store.agentOpen && agent.chat.id == c.id) {
+                    if c.flow != nil && c.plan == nil { Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 11)).foregroundColor(Theme.muted) }
+                    else if let p = store.data.projects.first(where: { $0.id == (c.plan?.projectID ?? c.projectID) }) { ProjectIcon(project: p, size: 18) }
+                    else { Image(systemName: "bubble.left").font(.system(size: 11)).foregroundColor(Theme.muted) }
+                } title: { Text(c.title) } trailing: { if over != c.id { state(c) } }
             }
-            .padding(.horizontal, 10).frame(height: 30)
-            .background(RoundedRectangle(cornerRadius: 8).fill(on ? Theme.tabOn : Color.clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .modifier(HoverGlow(radius: 8))
-        .help(c.title)
-        .contextMenu {
-            Button("Rinomina") { name = c.title; renaming = c.id; DispatchQueue.main.async { focus = true } }
-            Divider()
-            Button("Elimina") { agent.delete(c) }
+            .buttonStyle(.plain)
+            .help(c.title)
+            .overlay(alignment: .trailing) {
+                if over == c.id {
+                    Menu { actions(c) } label: { Image(systemName: "ellipsis").font(.system(size: 11, weight: .semibold)).foregroundColor(Theme.muted) }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.trailing, 8)
+                }
+            }
+            .onHover { h in if h { over = c.id } else if over == c.id { over = nil } }
+            .contextMenu { actions(c) }
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            sectionTitle("PLANCIA").padding(.bottom, 8).padding(.leading, 8)
-            Button { agent.new() } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "square.and.pencil").font(.system(size: 13)).foregroundColor(Theme.lime).frame(width: 22, height: 22)
-                    Text("Nuova chat").font(.system(size: 13, weight: .medium))
-                    Spacer()
+        if !agent.chats.isEmpty {
+            VStack(alignment: .leading, spacing: 1) {
+                SideHeader(title: "Chat", closed: $closed)
+                if !closed {
+                    ForEach(all ? agent.chats : Array(agent.chats.prefix(6))) { row($0) }
+                    if agent.chats.count > 6 {
+                        Button(all ? "Mostra meno" : "Mostra tutte") { withAnimation(.easeOut(duration: 0.16)) { all.toggle() } }
+                            .buttonStyle(.plain).font(.system(size: 12)).foregroundColor(Theme.muted)
+                            .padding(.leading, 37).frame(height: 28)
+                    }
                 }
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8).fill(store.agentOpen && agent.chat.messages.isEmpty ? Theme.tabOn : Color.clear))
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .modifier(HoverGlow(radius: 8))
-            .help("Dillo a Plancia (⌘N)")
-            ForEach(all ? agent.chats : Array(agent.chats.prefix(6))) { row($0) }
-            if agent.chats.count > 6 {
-                Button(all ? "Mostra meno" : "Mostra tutte (\(agent.chats.count))") { all.toggle() }
-                    .buttonStyle(.plain).font(.system(size: 11)).foregroundColor(Theme.muted).padding(.leading, 10).padding(.top, 4)
-            }
+            .padding(.bottom, 18)
         }
     }
 }
@@ -4334,7 +4376,7 @@ struct HomeView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ProjectsColumn().frame(width: 220)
+            ProjectsColumn().frame(width: 236)
             Rectangle().fill(Theme.line).frame(width: 1)
             GeometryReader { g in
                 ZStack(alignment: .trailing) {
@@ -4471,49 +4513,29 @@ struct ProjectRow: View {
     @EnvironmentObject var store: Store
     @State private var picking = false
 
-    private var count: Int {
-        store.data.tasks.filter { $0.state != .done && (project == nil || $0.projectID == project?.id) }.count
-    }
-
-    private func chooseFolder(_ p: Project) {
-        let panel = NSOpenPanel()
-        panel.title = "Cartella del progetto \(p.name)"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK, let u = panel.url { store.setPath(p, u.path) }
-    }
+    private var mine: [TaskItem] { store.data.tasks.filter { project == nil || $0.projectID == project?.id } }
 
     var body: some View {
         let selected = !store.agentOpen && store.selectedProject == project?.id
+        let doing = mine.filter { $0.state == .doing }
+        let busy = doing.filter { store.live[$0.id]?.isEmpty == false || store.running.contains($0.id) }.count
         Button { store.selectedProject = project?.id; store.agentOpen = false } label: {
-            HStack(spacing: 10) {
-                if let p = project {
-                    ProjectIcon(project: p)
-                } else {
-                    Image(systemName: "tray.full.fill").font(.system(size: 13)).foregroundColor(Theme.muted).frame(width: 22, height: 22)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(project?.name ?? "Tutti").font(.system(size: 13, weight: .medium)).lineLimit(1)
-                    if let path = project?.path, !path.isEmpty {
-                        Text(URL(fileURLWithPath: path).lastPathComponent)
-                            .font(mono(9)).foregroundColor(Theme.muted).lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 4)
-                if count > 0 { Text("\(count)").font(mono(10)).foregroundColor(Theme.muted) }
+            SideRow(on: selected) {
+                if let p = project { ProjectIcon(project: p, size: 18) }
+                else { Image(systemName: "square.grid.2x2").font(.system(size: 13)).foregroundColor(Theme.muted) }
+            } title: {
+                Text(project?.name ?? "Tutti i lavori")
+            } trailing: {
+                if busy > 0 { Circle().fill(Theme.amber).frame(width: 6, height: 6) }
+                if !doing.isEmpty { Text("\(doing.count)").font(.system(size: 11)).foregroundColor(Theme.muted).monospacedDigit() }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Theme.tabOn : Color.clear))
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .modifier(HoverGlow(radius: 8))
+        .help("\(doing.count) in corso" + (busy > 0 ? ", \(busy) al lavoro adesso" : "") + " · \(mine.filter { $0.state == .todo }.count) da fare")
         .contextMenu {
             if let p = project {
+                Button("Modifica…") { store.editing = ProjectEdit(id: p.id) }
                 Button("Cambia icona…") { picking = true }
-                Button("Scegli la cartella…") { chooseFolder(p) }
                 Divider()
                 Button("Rimuovi progetto") { store.removeProject(p) }
             }
@@ -4524,36 +4546,270 @@ struct ProjectRow: View {
     }
 }
 
+// Tutte le righe della barra laterale hanno la stessa forma: icona, titolo, stato.
+struct SideRow<Icon: View, Title: View, Trailing: View>: View {
+    var on = false
+    @ViewBuilder var icon: Icon
+    @ViewBuilder var title: Title
+    @ViewBuilder var trailing: Trailing
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            icon.frame(width: 20, height: 20)
+            title.font(.system(size: 13, weight: on ? .medium : .regular)).foregroundColor(on || hover ? .white : Color(white: 0.78)).lineLimit(1)
+            Spacer(minLength: 6)
+            HStack(spacing: 6) { trailing }
+        }
+        .padding(.horizontal, 8).frame(height: 32)
+        .background(RoundedRectangle(cornerRadius: 8).fill(on ? Theme.tabOn : Color.white.opacity(hover ? 0.05 : 0)))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.1), value: hover)
+    }
+}
+
+// Titolo di sezione: si chiude con un clic; il + compare passando sopra.
+struct SideHeader: View {
+    let title: String
+    @Binding var closed: Bool
+    var help = ""
+    var add: (() -> Void)?
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Button { withAnimation(.easeOut(duration: 0.16)) { closed.toggle() } } label: {
+                HStack(spacing: 5) {
+                    Text(title).font(.system(size: 11.5, weight: .medium)).foregroundColor(Theme.muted)
+                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundColor(Theme.muted)
+                        .rotationEffect(.degrees(closed ? -90 : 0)).opacity(hover || closed ? 1 : 0)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if let a = add { IconButton(symbol: "plus", help: help, size: 10) { a() }.opacity(hover ? 1 : 0.45) }
+        }
+        .padding(.leading, 8).frame(height: 26)
+        .onHover { hover = $0 }
+    }
+}
+
+struct ProjectEdit: Equatable { var id: UUID? }
+
+// Un progetto è un nome e i suoi repository. Stessa finestra per crearlo e per modificarlo.
+struct ProjectSheet: View {
+    @ObservedObject var regia: Regia
+    let edit: ProjectEdit
+    @EnvironmentObject var store: Store
+    @State private var name = ""
+    @State private var chosen: [String] = []
+    @State private var extra: [String] = []        // cartelle aggiunte a mano
+    @State private var search = ""
+    @State private var loading = true
+    @State private var picking = false
+    @State private var asking = false
+    @FocusState private var focus: Bool
+
+    private var project: Project? { store.data.projects.first(where: { $0.id == edit.id }) }
+
+    // La parte in comune fra i nomi dei repository scelti, altrimenti il primo.
+    private var suggested: String {
+        let n = chosen.map { ($0 as NSString).lastPathComponent }
+        guard let f = n.first else { return "" }
+        let common = n.dropFirst().reduce(f) { $0.commonPrefix(with: $1, options: .caseInsensitive) }.trimmingCharacters(in: CharacterSet(charactersIn: "-_. "))
+        return n.count > 1 && common.count >= 3 ? common : f
+    }
+    private var label: String {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? suggested : t
+    }
+    private var twin: Bool { store.data.projects.contains { $0.id != edit.id && $0.name.lowercased() == label.lowercased() } }
+
+    private var list: [WorkFolder] {
+        let added = extra.filter { e in !regia.folders.contains(where: { $0.path == e }) }.map { WorkFolder(path: $0, uses: 0, last: .distantPast, remote: nil) }
+        let q = search.lowercased()
+        let found = (added + regia.folders).filter { q.isEmpty || $0.name.lowercased().contains(q) || ($0.remote ?? "").lowercased().contains(q) }
+        // Prima quelli già scelti all'apertura, poi quelli liberi, in fondo quelli di altri progetti.
+        func rank(_ f: WorkFolder) -> Int { extra.contains(f.path) ? 0 : (owner(f) == nil ? 1 : 2) }
+        return [0, 1, 2].flatMap { n in found.filter { rank($0) == n } }
+    }
+
+    private func owner(_ f: WorkFolder) -> Project? {
+        guard let id = store.projectID(repo: f.remote, cwd: f.path), id != edit.id else { return nil }
+        return store.data.projects.first(where: { $0.id == id })
+    }
+
+    private func toggle(_ p: String) { if chosen.contains(p) { chosen.removeAll { $0 == p } } else { chosen.append(p) } }
+
+    private func browse() {
+        let panel = NSOpenPanel()
+        panel.title = "Aggiungi un repository"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return }
+        for u in panel.urls {
+            let p = WorkFolders.root(of: u.path) ?? u.path
+            if !regia.folders.contains(where: { $0.path == p }) && !extra.contains(p) { extra.insert(p, at: 0) }
+            if !chosen.contains(p) { chosen.append(p) }
+        }
+    }
+
+    private func close() { store.editing = nil }
+    private func save() {
+        guard !label.isEmpty, !twin else { return }
+        // Niente di cambiato: resta com'era, repository riconosciuti dal nome compresi.
+        if let p = project, p.name == label, Set(chosen) == Set(regia.repos(p.id).map { $0.path }) { close(); return }
+        regia.saveProject(edit.id, name: label, paths: chosen)
+        close()
+    }
+
+    private func row(_ f: WorkFolder) -> some View {
+        let on = chosen.contains(f.path)
+        return Button { toggle(f.path) } label: {
+            HStack(spacing: 11) {
+                Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundColor(.black).opacity(on ? 1 : 0)
+                    .frame(width: 16, height: 16)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(on ? Theme.lime : .clear))
+                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(on ? Theme.lime : Color(white: 0.35), lineWidth: 1))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(f.name).font(.system(size: 13)).foregroundColor(UI.fg)
+                    Text((f.path as NSString).abbreviatingWithTildeInPath).font(.system(size: 11)).foregroundColor(UI.muted).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                if let o = owner(f) { HStack(spacing: 5) { ProjectIcon(project: o, size: 13); Text(o.name) }.font(.system(size: 11)).foregroundColor(UI.muted) }
+            }
+            .padding(.horizontal, 12).frame(height: 46)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .modifier(HoverGlow(radius: 0))
+        .help(f.path)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.65).contentShape(Rectangle()).onTapGesture { close() }
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text(edit.id == nil ? "Nuovo progetto" : "Modifica progetto").font(.system(size: 17, weight: .semibold)).foregroundColor(UI.fg)
+                    Spacer()
+                    IconButton(symbol: "xmark", help: "Chiudi (Esc)") { close() }
+                }
+                HStack(spacing: 12) {
+                    if let p = project {
+                        Button { picking = true } label: { ProjectIcon(project: p, size: 36) }.buttonStyle(.plain).help("Cambia icona")
+                            .popover(isPresented: $picking, arrowEdge: .bottom) { IconPicker(project: p) { picking = false }.environmentObject(store) }
+                    }
+                    TextField(suggested.isEmpty ? "Nome del progetto" : suggested, text: $name)
+                        .textFieldStyle(.plain).font(.system(size: 14)).foregroundColor(UI.fg).focused($focus)
+                        .padding(.horizontal, 12).frame(height: 38)
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(twin ? Theme.amber : (focus ? Color(white: 0.38) : UI.border), lineWidth: 1).allowsHitTesting(false))
+                        .onSubmit { save() }
+                }
+                if twin { Text("C'è già un progetto con questo nome").font(.system(size: 11)).foregroundColor(Theme.amber) }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Repository").font(.system(size: 13, weight: .medium)).foregroundColor(UI.fg)
+                        if !chosen.isEmpty { Text(chosen.count == 1 ? "1 scelto" : "\(chosen.count) scelti").font(.system(size: 12)).foregroundColor(UI.muted) }
+                        Spacer()
+                        Button { browse() } label: { HStack(spacing: 5) { Image(systemName: "folder.badge.plus").font(.system(size: 11)); Text("Altra cartella…") } }.buttonStyle(UIButton(look: .ghost))
+                    }
+                    VStack(spacing: 0) {
+                        HStack(spacing: 9) {
+                            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundColor(UI.muted)
+                            TextField("Cerca fra i repository sul Mac", text: $search).textFieldStyle(.plain).font(.system(size: 13)).foregroundColor(UI.fg)
+                        }
+                        .padding(.horizontal, 12).frame(height: 38)
+                        Rectangle().fill(UI.border).frame(height: 1)
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                if loading && list.isEmpty { ProgressView().controlSize(.small).padding(.top, 30) }
+                                else if list.isEmpty { Text(search.isEmpty ? "Nessun repository trovato: aggiungi una cartella." : "Nessun risultato").font(.system(size: 12)).foregroundColor(UI.muted).padding(.top, 30) }
+                                ForEach(list, id: \.path) { row($0) }
+                            }
+                        }
+                        .frame(height: 276)
+                    }
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                HStack(spacing: 8) {
+                    if let p = project {
+                        if asking {
+                            Text("Le card restano in Tutti.").font(.system(size: 12)).foregroundColor(UI.muted)
+                            Button("Elimina") { store.removeProject(p); close() }.buttonStyle(UIButton())
+                        } else { Button("Elimina progetto") { asking = true }.buttonStyle(UIButton(look: .ghost)) }
+                    }
+                    Spacer()
+                    Button("Annulla") { close() }.buttonStyle(UIButton())
+                    Button(edit.id == nil ? "Crea progetto" : "Salva") { save() }.buttonStyle(UIButton(look: .primary))
+                        .keyboardShortcut(.return, modifiers: .command).disabled(label.isEmpty || twin)
+                }
+            }
+            .padding(24)
+            .frame(width: 560)
+            .background(RoundedRectangle(cornerRadius: 16).fill(UI.card))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
+            .shadow(color: .black.opacity(0.6), radius: 30, y: 12)
+        }
+        .background(Button("") { close() }.keyboardShortcut(.cancelAction).opacity(0))
+        .onAppear {
+            name = project?.name ?? ""
+            chosen = regia.repos(edit.id).map { $0.path }
+            extra = chosen
+            regia.loadFolders {
+                loading = false
+                if chosen.isEmpty, project?.repos == nil { chosen = regia.repos(edit.id).map { $0.path } }
+            }
+            DispatchQueue.main.async { focus = true }
+        }
+    }
+}
+
 struct ProjectsColumn: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var hub: Hub
-    @State private var newName = ""
+    @AppStorage("side.jobs") private var closed = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
+            NewChatRow(agent: hub.agent).padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 10)
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 4) {
-                    AgentSection(agent: hub.agent).padding(.bottom, 22)
-                    sectionTitle("PROGETTI").padding(.bottom, 8).padding(.leading, 8)
-                    ProjectRow(project: nil)
-                    ForEach(store.data.projects) { p in ProjectRow(project: p) }
+                VStack(alignment: .leading, spacing: 1) {
+                    AgentSection(agent: hub.agent)
+                    SideHeader(title: "Lavori", closed: $closed)
+                    if !closed {
+                        ProjectRow(project: nil)
+                        ForEach(store.data.projects) { p in ProjectRow(project: p) }
+                        Button { store.editing = ProjectEdit(id: nil) } label: {
+                            SideRow {
+                                Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundColor(Theme.muted)
+                            } title: {
+                                Text("Nuovo progetto").foregroundColor(Theme.muted)
+                            } trailing: { EmptyView() }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.bottom, 12)
+            }
+            Rectangle().fill(Theme.line).frame(height: 1)
+            Button { hub.openSettings() } label: {
+                SideRow {
+                    Image(systemName: "gearshape").font(.system(size: 13)).foregroundColor(Theme.muted)
+                } title: {
+                    Text("Impostazioni")
+                } trailing: {
+                    Text("⌘,").font(.system(size: 11)).foregroundColor(Color(white: 0.35))
                 }
             }
-            HStack(spacing: 6) {
-                TextField("+ nuovo progetto", text: $newName)
-                    .textFieldStyle(.plain)
-                    .font(mono(11))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Theme.panel))
-                    .onSubmit {
-                        store.addProject(newName)
-                        newName = ""
-                    }
-                IconButton(symbol: "gearshape", help: "Impostazioni (⌘,)", size: 13) { hub.openSettings() }
-            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10).padding(.vertical, 8)
         }
-        .padding(14)
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 }
@@ -4571,7 +4827,7 @@ struct BoardColumn: View {
     }
 
     private var title: String {
-        store.projectName(store.selectedProject) ?? "Tutti i compiti"
+        store.projectName(store.selectedProject) ?? "Tutti i lavori"
     }
 
     var body: some View {
@@ -5523,6 +5779,9 @@ extension Store {
             return !p.path.isEmpty && ((cwd.map { ($0 + "/").hasPrefix(p.path + "/") } ?? false)
                 || plain((p.path as NSString).lastPathComponent) == name)
         }
+        // Quello che hai scelto tu viene prima dei nomi.
+        if let k = repo?.lowercased(), let p = data.projects.first(where: { $0.remotes?.contains(where: { $0.lowercased() == k }) == true }) { return p.id }
+        if let c = cwd, let p = data.projects.first(where: { $0.repos?.contains(where: { (c + "/").hasPrefix($0 + "/") }) == true }) { return p.id }
         if let p = data.projects.first(where: exact) { return p.id }
         return data.projects.first(where: { p in
             let n = plain(p.name)
@@ -8287,9 +8546,41 @@ final class Regia: ObservableObject {
         return Array(folders.filter { hub.store.projectID(repo: $0.remote, cwd: $0.path) == p.id }.prefix(12))
     }
 
+    func remotes(_ paths: [String]) -> [String] { paths.compactMap { p in folders.first(where: { $0.path == p })?.remote ?? WorkFolders.remote(of: p) } }
+
+    // Crea o aggiorna un progetto. Le card senza progetto che vengono da quei repository ci finiscono dentro.
+    func saveProject(_ id: UUID?, name: String, paths: [String]) {
+        guard let hub = hub else { return }
+        let store = hub.store
+        let links = remotes(paths)
+        let target: UUID
+        if let i = store.data.projects.firstIndex(where: { $0.id == id }) {
+            target = store.data.projects[i].id
+            store.data.projects[i].name = name
+            store.data.projects[i].repos = paths
+            store.data.projects[i].remotes = links
+        } else {
+            var p = Project(name: name)
+            p.repos = paths
+            p.remotes = links
+            store.data.projects.append(p)
+            target = p.id
+            store.selectedProject = target
+            store.agentOpen = false
+        }
+        let keys = Set(links.map { $0.lowercased() })
+        for n in store.data.tasks.indices where store.data.tasks[n].projectID == nil {
+            let t = store.data.tasks[n]
+            let k = (t.repo ?? t.ghKey?.split(separator: "#").first.map(String.init))?.lowercased()
+            if let k = k, keys.contains(k) { store.data.tasks[n].projectID = target }
+        }
+        objectWillChange.send()
+    }
+
     func setRepos(_ id: UUID?, _ paths: [String]) {
         guard let hub = hub, let i = hub.store.data.projects.firstIndex(where: { $0.id == id }) else { return }
         hub.store.data.projects[i].repos = paths
+        hub.store.data.projects[i].remotes = remotes(paths)
         objectWillChange.send()
     }
 
@@ -9476,7 +9767,8 @@ struct RegiaOverlay: View {
     @EnvironmentObject var store: Store
 
     var body: some View {
-        if regia.draft != nil { RegiaPanel(regia: regia) }
+        if let e = store.editing { ProjectSheet(regia: regia, edit: e) }
+        else if regia.draft != nil { RegiaPanel(regia: regia) }
         else if let t = store.data.tasks.first(where: { $0.id == regia.shown }) { ResultPanel(regia: regia, task: t) }
     }
 }
