@@ -1164,6 +1164,7 @@ final class Hub: ObservableObject {
     private var watchTimer: Timer?
     private var trackTimer: Timer?
     private(set) lazy var tracker = Tracker(hub: self)
+    private let dockIcon = DockIcon()
     private(set) lazy var regia = Regia(hub: self)
     private var watchBusy = false
     private let watchQueue = DispatchQueue(label: "plancia.watch", qos: .utility)
@@ -1192,6 +1193,7 @@ final class Hub: ObservableObject {
             self?.refreshUsage()
         }
         trackTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            self?.dockIcon.start()
             self?.tracker.tick()
         }
         watchTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -2823,6 +2825,125 @@ struct HomeTab: View {
 
 // Il logo di Plancia: quattro quadrati, il verde in alto a sinistra. Ogni 8 secondi il verde fa il giro in
 // senso orario e torna al suo posto. L'animazione la esegue il sistema grafico, senza ridisegnare la barra.
+// I tempi del giro, uguali per il logo in alto e per l'icona nel Dock.
+enum Giro {
+    static let cycle = 8.0, step = 0.32, fade = 0.14
+    static let start = cycle - step * 4 - 0.2      // sta fermo, poi parte il giro
+    static var now: Double { CACurrentMediaTime().truncatingRemainder(dividingBy: cycle) }
+
+    // Quanto è acceso ogni quadrato (0-1) in un istante del ciclo.
+    static func lit(_ i: Int, _ t: Double) -> Double {
+        func ramp(_ a: Double) -> Double { min(1, max(0, (t - a) / fade)) }
+        if i == 0 { return 1 - ramp(start) + ramp(start + step * 4 - fade) }
+        let b = start + step * Double(i)
+        return ramp(b - fade) - ramp(b + step - fade)
+    }
+}
+
+// L'icona nel Dock fa lo stesso giro. Si ridisegna solo durante il giro, poi resta l'icona normale.
+final class DockIcon {
+    private let view = Face()
+    private var timer: Timer?
+    private var tried = false
+
+    func start() {
+        guard !tried else { return }
+        tried = true
+        let ok = view.prepare()
+        print("[dock] icona animata:", ok ? "sì" : "no")
+        if ok { rest() }
+    }
+
+    private func rest() {
+        timer?.invalidate()
+        let wait = (Giro.start - Giro.now + Giro.cycle).truncatingRemainder(dividingBy: Giro.cycle)
+        let t = Timer(timeInterval: max(0.02, wait), repeats: false) { [weak self] _ in self?.spin() }
+        t.tolerance = 0.02
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func spin() {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled {
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: Giro.cycle, repeats: false) { [weak self] _ in self?.rest() }
+            return
+        }
+        let tile = NSApp.dockTile
+        view.frame = NSRect(origin: .zero, size: tile.size)
+        if tile.contentView !== view { tile.contentView = view }
+        let t = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let now = Giro.now
+            let done = now < Giro.start - 0.5 || now > Giro.start + Giro.step * 4 + 0.02
+            let l = done ? [1, 0, 0, 0] : (0..<4).map { Giro.lit($0, now) }
+            if l != self.view.lit {
+                self.view.lit = l
+                NSApp.dockTile.display()
+            }
+            if done { self.rest() }
+        }
+        timer?.invalidate()
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private final class Face: NSView {
+        var lit: [Double] = [1, 0, 0, 0]
+        private var base: NSImage?
+        private var box = CGRect.zero          // il quadrato acceso, in frazioni dell'icona
+        private var ground = NSColor.black
+        private var off = NSColor(white: 0.23, alpha: 1)
+        private let on = NSColor(Theme.lime)
+
+        override var isFlipped: Bool { true }
+
+        // Trova i quadrati nell'icona vera: macOS può ridimensionarla.
+        func prepare() -> Bool {
+            guard let img = NSApp.applicationIconImage?.copy() as? NSImage else { return false }
+            let n = 256
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8, samplesPerPixel: 4,
+                                             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return false }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            img.draw(in: NSRect(x: 0, y: 0, width: n, height: n))
+            NSGraphicsContext.restoreGraphicsState()
+            var x0 = n, y0 = n, x1 = -1, y1 = -1
+            for y in 0..<n {
+                for x in 0..<n {
+                    guard let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.9, c.greenComponent > 0.6, c.greenComponent - c.blueComponent > 0.35 else { continue }
+                    x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y)
+                }
+            }
+            let side = x1 - x0 + 1
+            guard side > 20, abs((y1 - y0 + 1) - side) < 6 else { return false }
+            let f = CGFloat(n)
+            box = CGRect(x: CGFloat(x0) / f, y: CGFloat(y0) / f, width: CGFloat(side) / f, height: CGFloat(y1 - y0 + 1) / f)
+            let gap = x1 + max(2, Int(Double(side) * 0.0864))
+            if let c = rep.colorAt(x: min(gap, n - 1), y: (y0 + y1) / 2) { ground = c }
+            if let c = rep.colorAt(x: min(x0 + side * 3 / 2 + side / 5, n - 1), y: (y0 + y1) / 2) { off = c }
+            base = img
+            return true
+        }
+
+        override func draw(_ dirty: NSRect) {
+            base?.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            if lit == [1, 0, 0, 0] { return }
+            let w = box.width * bounds.width, h = box.height * bounds.height
+            let dx = w * 224 / 191, dy = h * 224 / 191
+            let spots = [(0, 0), (1, 0), (1, 1), (0, 1)]       // orario da in alto a sinistra
+            for (i, p) in spots.enumerated() {
+                let q = NSRect(x: box.minX * bounds.width + CGFloat(p.0) * dx, y: box.minY * bounds.height + CGFloat(p.1) * dy, width: w, height: h)
+                let round = w * 0.29
+                ground.setFill()
+                NSBezierPath(roundedRect: q.insetBy(dx: -0.7, dy: -0.7), xRadius: round, yRadius: round).fill()
+                (off.blended(withFraction: CGFloat(lit[i]), of: on) ?? off).setFill()
+                NSBezierPath(roundedRect: q, xRadius: round, yRadius: round).fill()
+            }
+        }
+    }
+}
+
 struct LogoMark: NSViewRepresentable {
     @Environment(\.accessibilityReduceMotion) private var reduce
 
@@ -2834,8 +2955,8 @@ struct LogoMark: NSViewRepresentable {
         private let off = NSColor(white: 0.27, alpha: 1).cgColor
         private let squares = (0..<4).map { _ in CALayer() }     // orario da in alto a sinistra
         private var animated = false
-        private let cycle = 8.0
-        private let step = 0.32
+        private let cycle = Giro.cycle
+        private let step = Giro.step
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -2881,8 +3002,7 @@ struct LogoMark: NSViewRepresentable {
         private func restart() {
             for q in squares { q.removeAnimation(forKey: "giro") }
             guard animated, window != nil else { return }
-            let start = cycle - step * 4 - 0.2      // sta fermo, poi parte il giro
-            let fade = 0.14
+            let start = Giro.start, fade = Giro.fade
             func at(_ t: Double) -> NSNumber { NSNumber(value: min(1, max(0, t / cycle))) }
             for (i, q) in squares.enumerated() {
                 let a = CAKeyframeAnimation(keyPath: "backgroundColor")
@@ -2896,6 +3016,7 @@ struct LogoMark: NSViewRepresentable {
                     a.keyTimes = [0, at(t - fade), at(t), at(t + step - fade), at(t + step), 1]
                 }
                 a.duration = cycle
+                a.timeOffset = Giro.now       // stesso passo dell'icona nel Dock
                 a.repeatCount = .infinity
                 q.add(a, forKey: "giro")
             }
