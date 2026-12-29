@@ -8,7 +8,8 @@ Plancia docks the **real** app windows, not web versions. The interface is in It
 
 ## What it does
 
-- **Tabs for real apps.** Codex, Claude, Warp or any other app, docked in one window. Several Codex or Claude accounts can stay open at once, each with its own profile.
+- **Tabs for real apps.** Codex, Claude, Warp or any other app, docked in one window. Several Codex or Claude accounts can stay open at once, each with its own profile. Hold ⌃ and press Tab to switch between them.
+- **Usage at a glance.** Remaining Codex and Claude limits on each tab. Claude's come from Claude Code's own `/usage` command, after you sign in to Claude Code once.
 - **A dashboard.** Projects, a kanban board, a list view, named groups of tasks (by hand or by parent issue), and export to Markdown or JSON.
 - **GitHub.** Open issues and pull requests that concern you, with a preview of description, files and comments. Drag one onto the board to add it.
 - **Codex on a task.** Starts `codex exec` on a card, in the matching project folder, after you confirm.
@@ -33,7 +34,7 @@ GitHub is optional. Paste a personal access token in the GitHub column; it is st
 ## Good to know
 
 - **Private macOS functions.** Listing desktops and moving apps between them uses undocumented SkyLight functions and a synthetic trackpad gesture. A macOS update can break this part.
-- **Your data stays on your Mac.** Tasks and profiles live in `~/Library/Application Support/Hub`. Plancia talks to GitHub directly, and to Codex through its own command-line tool.
+- **Your data stays on your Mac.** Tasks and profiles live in `~/Library/Application Support/Hub`. Plancia talks to GitHub directly, and to Codex and Claude Code through their own command-line tools.
 - **Closing a tab closes the app** docked in it.
 - Plancia is an independent project, not affiliated with OpenAI, Anthropic or GitHub.
 

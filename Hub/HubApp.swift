@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import UniformTypeIdentifiers
 import Security
+import Carbon.HIToolbox
 
 // MARK: - Modello
 
@@ -56,6 +57,7 @@ struct UsageWindow {
     var usedPercent: Double
     var label: String
     var resetsAt: Date?
+    var resetText: String?             // Claude dà il ripristino già scritto, es. "Dec 29, 6pm"
     var remaining: Double { max(0, min(100, 100 - usedPercent)) }
 }
 
@@ -79,6 +81,7 @@ final class Instance: ObservableObject, Identifiable {
     @Published var accountEmail: String?
     @Published var usage: UsageInfo?
     @Published var usageNote: String?
+    @Published var needsLogin = false  // Claude Code non è collegato a questo account
     @Published var ramMB: Double = 0
     @Published var serverCount: Int = 0
     @Published var busy = false        // Codex sta lavorando a un compito
@@ -168,8 +171,11 @@ func remainingText(_ d: Date) -> String {
 }
 
 // Esegue un programma e ne restituisce l'output (con limite di tempo).
-func runTool(_ path: String, _ args: [String], timeout: TimeInterval = 6) -> String? {
+func runTool(_ path: String, _ args: [String], timeout: TimeInterval = 6, env: [String: String] = [:], cwd: String? = nil) -> String? {
     let p = Process()
+    if !env.isEmpty { p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 } }
+    if let c = cwd { p.currentDirectoryURL = URL(fileURLWithPath: c) }
+    p.standardInput = FileHandle.nullDevice
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     let pipe = Pipe()
@@ -485,6 +491,67 @@ final class Collector {
             Thread.sleep(forTimeInterval: 0.05)
         }
         return false
+    }
+}
+
+// L'uso di Claude lo dice Claude Code stesso: "claude -p /usage" non chiama nessun modello e non consuma nulla.
+// Plancia non legge né conserva le credenziali: le gestisce Claude Code.
+enum ClaudeUsage {
+    // Fra tutte le copie trovate (quella inclusa in Claude Desktop o installata a parte) si usa la più recente.
+    static func findBinary() -> String? {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        var list = [home + "/.local/bin/claude", home + "/.claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+        let bundled = home + "/Library/Application Support/Claude/claude-code"
+        for v in (try? fm.contentsOfDirectory(atPath: bundled)) ?? [] {
+            list.append(bundled + "/" + v + "/claude.app/Contents/MacOS/claude")
+            list.append(bundled + "/" + v + "/claude")
+        }
+        var best: (String, String)?
+        for c in list where fm.isExecutableFile(atPath: c) {
+            guard let out = runTool(c, ["--version"], timeout: 8), out.contains("Claude Code"),
+                  let v = out.split(separator: " ").first.map(String.init) else { continue }
+            if let b = best, b.1.compare(v, options: .numeric) != .orderedAscending { continue }
+            best = (c, v)
+        }
+        if let b = best { print("[uso] Claude Code", b.1) }
+        return best?.0
+    }
+
+    enum Result {
+        case ok(UsageInfo)
+        case login
+        case failed(String)
+    }
+
+    static func fetch(bin: String, env: [String: String]) -> Result {
+        let cwd = Hub.base.path
+        guard let raw = runTool(bin, ["auth", "status", "--json"], timeout: 15, env: env, cwd: cwd),
+              let d = raw.data(using: .utf8),
+              let st = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return .failed("Claude Code non risponde") }
+        guard st["loggedIn"] as? Bool == true else { return .login }
+        guard let out = runTool(bin, ["--safe-mode", "--no-session-persistence", "-p", "/usage"], timeout: 40, env: env, cwd: cwd) else {
+            return .failed("Claude Code non risponde")
+        }
+        var info = UsageInfo()
+        info.email = st["email"] as? String
+        info.primary = window(out, "Current session", "5h")
+        info.secondary = window(out, "Current week (all models)", "7g")
+        if info.primary == nil && info.secondary == nil { return .failed("limiti non disponibili") }
+        return .ok(info)
+    }
+
+    // "Current session: 12% used · 10m of 5h · resets Dec 29, 6pm (Europe/Rome)"
+    static func window(_ text: String, _ title: String, _ label: String) -> UsageWindow? {
+        guard let line = text.components(separatedBy: "\n").first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix(title) }),
+              let m = line.range(of: "[0-9]+(\\.[0-9]+)?% used", options: .regularExpression),
+              let n = Double(line[m].dropLast(6)) else { return nil }
+        var w = UsageWindow(usedPercent: n, label: label, resetsAt: nil)
+        if let t = line.range(of: "resets ") {
+            let rest = String(line[t.upperBound...])
+            w.resetText = (rest.components(separatedBy: " (").first ?? rest).trimmingCharacters(in: .whitespaces)
+        }
+        return w
     }
 }
 
@@ -979,7 +1046,15 @@ extension CodexUsage {
 
 final class Hub: ObservableObject {
     @Published var instances: [Instance] = []
-    @Published var activeID: UUID?            // nil = la tab "La mia"
+    @Published var activeID: UUID? {          // nil = la tab "La mia"
+        didSet {
+            let k = activeID ?? Hub.deskID
+            if recent.first != k { recent.removeAll { $0 == k }; recent.insert(k, at: 0) }
+        }
+    }
+    static let deskID = UUID()
+    private(set) var recent: [UUID] = [Hub.deskID]        // tab dalla più recente
+    private(set) lazy var switcher = TabSwitcher(hub: self)
     @Published var accessibilityOK = false
     @Published var screenCount = NSScreen.screens.count
     @Published var desks: [DeskDisplay] = []
@@ -1033,6 +1108,9 @@ final class Hub: ObservableObject {
     private var sysTimer: Timer?
     private var usageTimer: Timer?
     private var sysBusy = false
+    private var claudeBusy = false
+    private var claudeBin: String?
+    private let claudeQueue = DispatchQueue(label: "plancia.claude", qos: .utility)
     private var usageBusy = false
     private var lastAuto = Date.distantPast
     private let sysQueue = DispatchQueue(label: "plancia.system", qos: .utility)
@@ -1103,6 +1181,10 @@ final class Hub: ObservableObject {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refreshDesks() }
         StallWatch.start()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.updateSwitchKeys() }
+        DispatchQueue.main.async { [weak self] in self?.updateSwitchKeys() }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.refreshDesks() }
@@ -1471,6 +1553,20 @@ final class Hub: ObservableObject {
         let to = instances.firstIndex(where: { $0.id == target }) ?? instances.count
         instances.insert(item, at: to)
         persist()
+    }
+
+    // ⌃Tab è di Plancia solo mentre usi Plancia o un'app aperta dentro: altrove (Chrome, Safari…) resta loro.
+    func updateSwitchKeys() {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let ours = front == ProcessInfo.processInfo.processIdentifier
+            || instances.contains(where: { $0.app != nil && $0.app?.processIdentifier == front })
+        switcher.enable(ours)
+    }
+
+    // Le tab nell'ordine in cui le hai usate; quelle mai aperte in fondo.
+    func switchOrder() -> [UUID] {
+        let all = [Hub.deskID] + instances.map { $0.id }
+        return recent.filter { all.contains($0) } + all.filter { !recent.contains($0) }
     }
 
     func selectIndex(_ n: Int) {
@@ -1906,6 +2002,7 @@ final class Hub: ObservableObject {
         if relocating { return }
         let trusted = AXIsProcessTrusted()
         if trusted != accessibilityOK { accessibilityOK = trusted }
+        updateSwitchKeys()
         let n = NSScreen.screens.count
         if n != screenCount { screenCount = n }
         placeBars()
@@ -2214,7 +2311,75 @@ final class Hub: ObservableObject {
 
     // MARK: uso dei modelli e diario
 
+    // Il tab Claude di tutti i giorni usa l'accesso normale di Claude Code; gli altri profili ne hanno uno proprio.
+    private func claudeEnv(_ inst: Instance) -> [String: String] {
+        usesMainApp(inst) ? [:] : ["CLAUDE_CONFIG_DIR": inst.dataDir.appendingPathComponent("claude-home").path]
+    }
+
+    func refreshClaudeUsage() {
+        if claudeBusy { return }
+        let items = instances.filter { $0.kind == .claude }.map { ($0, claudeEnv($0)) }
+        if items.isEmpty { return }
+        claudeBusy = true
+        claudeQueue.async { [weak self] in
+            let bin = self?.claudeBin ?? ClaudeUsage.findBinary()
+            for (inst, env) in items {
+                let res = bin.map { ClaudeUsage.fetch(bin: $0, env: env) } ?? .failed("serve Claude Code")
+                DispatchQueue.main.async {
+                    inst.needsLogin = false
+                    switch res {
+                    case .ok(let info):
+                        let mine = inst.displayName.contains("@") ? inst.displayName.lowercased() : nil
+                        if let e = info.email?.lowercased(), let m = mine, e != m {
+                            // Claude Code è entrato con un altro account: quei numeri non sono di questo tab.
+                            inst.usage = nil
+                            inst.usageNote = "è collegato " + e
+                            inst.needsLogin = true
+                        } else {
+                            inst.usage = info
+                            inst.usageNote = nil
+                            if inst.accountEmail == nil, let e = info.email { inst.accountEmail = e; self?.persist() }
+                        }
+                    case .login:
+                        inst.usage = nil
+                        inst.usageNote = nil
+                        inst.needsLogin = true
+                    case .failed(let why):
+                        // Se avevamo già i numeri si tengono gli ultimi.
+                        inst.usageNote = why
+                    }
+                    print("[uso] claude:", inst.usage != nil ? "ok" : (inst.needsLogin ? "da collegare" : (inst.usageNote ?? "")))
+                }
+            }
+            DispatchQueue.main.async { self?.claudeBin = bin; self?.claudeBusy = false }
+        }
+    }
+
+    // Accesso ufficiale di Claude Code: apre il browser, confermi tu lì. Plancia non vede né password né codici.
+    func connectClaude(_ inst: Instance) {
+        guard let bin = claudeBin else { refreshClaudeUsage(); return }
+        let a = NSAlert()
+        a.messageText = "Mostrare l'uso di Claude?"
+        a.informativeText = "Si apre il browser per collegare Claude Code al tuo account"
+            + (inst.displayName.contains("@") ? " " + inst.displayName : "")
+            + ". Confermi lì, una volta sola. Leggere l'uso non consuma nulla."
+        a.addButton(withTitle: "Collega")
+        a.addButton(withTitle: "Annulla")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        inst.needsLogin = false
+        inst.usageNote = "aspetto la conferma nel browser"
+        var args = ["auth", "login", "--claudeai"]
+        if inst.displayName.contains("@") { args += ["--email", inst.displayName] }
+        let env = claudeEnv(inst)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = runTool(bin, args, timeout: 300, env: env, cwd: Hub.base.path)
+            DispatchQueue.main.async { self?.refreshClaudeUsage() }
+        }
+    }
+
     func refreshUsage() {
+        refreshClaudeUsage()
         if usageBusy { return }
         let codex = instances.filter { $0.kind == .codex }
         guard !codex.isEmpty else { return }
@@ -2597,6 +2762,7 @@ func usageText(_ w: UsageWindow) -> Text {
 func resetHelp(_ w: UsageWindow) -> String {
     var s = "Rimasto nella finestra \(w.label): \(Int(w.remaining.rounded()))%"
     if let d = w.resetsAt { s += " · si azzera tra \(remainingText(d))" }
+    else if let t = w.resetText { s += " · si azzera: \(t)" }
     return s
 }
 
@@ -2760,6 +2926,36 @@ struct TabClick: NSViewRepresentable {
     }
 }
 
+// Icona vera dell'app, presa da quella installata sul Mac: vale per qualsiasi app, senza loghi da salvare.
+struct AppIcon: View {
+    @ObservedObject var inst: Instance
+    var size: CGFloat
+    @EnvironmentObject var hub: Hub
+    private static let cache = NSCache<NSString, NSImage>()
+
+    private var image: NSImage? {
+        let path = inst.kind == .app ? inst.appPath : (hub.knownAppURL(inst.kind)?.path ?? inst.app?.bundleURL?.path)
+        guard let p = path, FileManager.default.fileExists(atPath: p) else { return inst.app?.icon }
+        if let c = AppIcon.cache.object(forKey: p as NSString) { return c }
+        let img = NSWorkspace.shared.icon(forFile: p)
+        AppIcon.cache.setObject(img, forKey: p as NSString)
+        return img
+    }
+
+    var body: some View {
+        if let img = image {
+            Image(nsImage: img).resizable().interpolation(.high).scaledToFit().frame(width: size, height: size)
+        } else {
+            Text(inst.glyph)
+                .font(mono(size * 0.4, .medium))
+                .foregroundColor(inst.color)
+                .frame(width: size * 0.82, height: size * 0.82)
+                .overlay(RoundedRectangle(cornerRadius: size * 0.2).stroke(inst.color.opacity(0.7), lineWidth: 1))
+                .frame(width: size, height: size)
+        }
+    }
+}
+
 struct TabItem: View {
     @ObservedObject var inst: Instance
     @EnvironmentObject var hub: Hub
@@ -2793,10 +2989,8 @@ struct TabItem: View {
                 .foregroundColor(Theme.muted)
                 .lineLimit(1)
         } else {
-            Text("uso: n/d")
-                .font(mono(10))
-                .foregroundColor(Theme.muted)
-                .help("Claude Desktop non rende leggibile l'uso rimasto ad altri programmi. Lo trovi in Impostazioni ▸ Utilizzo.")
+            Text(inst.usageNote.map { "uso: \($0)" } ?? (inst.needsLogin ? "uso: da collegare" : "uso: lettura…"))
+                .font(mono(10)).foregroundColor(Theme.muted).lineLimit(1).truncationMode(.middle)
         }
     }
 
@@ -2816,11 +3010,7 @@ struct TabItem: View {
         HStack(spacing: 4) {
             Button { hub.select(inst.id) } label: {
                 HStack(spacing: 10) {
-                    Text(inst.glyph)
-                        .font(mono(12, .medium))
-                        .foregroundColor(inst.color)
-                        .frame(width: 28, height: 28)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(inst.color.opacity(0.7), lineWidth: 1))
+                    AppIcon(inst: inst, size: 36)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Circle().fill(dot).frame(width: inst.unread ? 8 : 6, height: inst.unread ? 8 : 6)
@@ -2846,6 +3036,14 @@ struct TabItem: View {
                                   hub.shift(inst.id, by: Int((dx / (width + 6)).rounded()))
                               }))
 
+            if inst.needsLogin {
+                Button("Collega") { hub.connectClaude(inst) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Theme.lime)
+                    .fixedSize()
+                    .help("Mostra qui le barre 5 ore e settimana di Claude")
+            }
             Button { hub.askRemove(inst) } label: {
                 Text("×").font(mono(16)).foregroundColor(Theme.muted)
                     .frame(width: 24, height: 24)
@@ -2872,6 +3070,7 @@ struct TabItem: View {
         .contextMenu {
             if inst.kind != .app {
                 Button("Cambia email…") { hub.rename(inst) }
+                if inst.kind == .claude { Button("Collega l'uso di Claude…") { hub.connectClaude(inst) } }
                 if hub.usesMainApp(inst) {
                     Button("Usa un profilo separato…") { hub.setMainApp(inst, false) }
                 } else {
@@ -3080,6 +3279,7 @@ struct BackdropNote: View {
 struct HomeView: View {
     @EnvironmentObject var gh: GitHub
     @AppStorage("ghWidth") private var ghWidth = 320.0
+    @AppStorage("ghHidden") private var ghHidden = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -3103,9 +3303,15 @@ struct HomeView: View {
                 .clipped()
                 .animation(.spring(response: 0.32, dampingFraction: 0.88), value: gh.preview != nil)
             }
-            ResizeHandle(width: $ghWidth, range: 260...620, initial: 320)
-            GitHubColumn().frame(width: CGFloat(ghWidth))
+            if !ghHidden {
+                HStack(spacing: 0) {
+                    ResizeHandle(width: $ghWidth, range: 260...620, initial: 320)
+                    GitHubColumn().frame(width: CGFloat(ghWidth))
+                }
+                .transition(.move(edge: .trailing))
+            }
         }
+        .clipped()
         .background(Theme.bg)
     }
 }
@@ -3297,6 +3503,7 @@ struct BoardColumn: View {
     @EnvironmentObject var gh: GitHub
     @State private var mode = 0
     @State private var newTask = ""
+    @AppStorage("ghHidden") private var ghHidden = false
 
     private var tasks: [TaskItem] {
         store.data.tasks.filter { store.selectedProject == nil || $0.projectID == store.selectedProject }
@@ -3327,6 +3534,9 @@ struct BoardColumn: View {
                 ExportMenu()
                 Segments(items: [(0, "Kanban"), (1, "Lista")], selection: $mode)
                     .frame(width: 160)
+                IconButton(symbol: "sidebar.right", help: ghHidden ? "Mostra GitHub" : "Nascondi GitHub", size: 14) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { ghHidden.toggle() }
+                }
             }
             TextField("nuovo compito, poi invio", text: $newTask)
                 .textFieldStyle(.plain)
@@ -3487,6 +3697,11 @@ struct TaskGroupBox<Content: View>: View {
                     .onExitCommand { store.renaming = nil }
                     .onChange(of: focused) { f in if !f { commit() } }
             } else {
+                // Il logo resta visibile anche a gruppo chiuso, se le card sono tutte dello stesso progetto.
+                if store.selectedProject == nil, Set(all.map { $0.projectID }).count == 1,
+                   let pr = store.data.projects.first(where: { $0.id == all.first?.projectID }) {
+                    ProjectIcon(project: pr, size: 16).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3 }.help(pr.name)
+                }
                 Text(group.name).font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     .help(group.name)
@@ -3720,6 +3935,13 @@ struct TaskLine: View {
                     .foregroundColor(t.state == .done ? Theme.lime : Theme.muted)
             }
             .buttonStyle(.plain)
+            if store.selectedProject == nil {
+                if let pr = store.data.projects.first(where: { $0.id == t.projectID }) {
+                    ProjectIcon(project: pr, size: 18).help(pr.name)
+                } else {
+                    Color.clear.frame(width: 18, height: 18)
+                }
+            }
             Text(t.title)
                 .font(.system(size: 13))
                 .strikethrough(t.state == .done)
@@ -5294,6 +5516,179 @@ struct SearchView: View {
     }
 }
 
+// MARK: - Cambio tab da tastiera
+
+// ⌃Tab come ⌘Tab, ma solo fra le tab di Plancia: un colpo torna all'ultima usata, tenendo premuto ⌃
+// si scorre (⇧ all'indietro) e al rilascio si apre quella evidenziata. Funziona anche dentro Codex e Claude.
+final class TabSwitcher: ObservableObject {
+    @Published var order: [UUID] = []
+    @Published var index = 0
+    private weak var hub: Hub?
+    private var keys: [EventHotKeyRef] = []
+    private var handler: EventHandlerRef?
+    private var poll: Timer?
+    private var panel: NSPanel?
+    private var began = Date()
+    private static let signature: OSType = 0x504C_4E43     // "PLNC"
+
+    init(hub: Hub) { self.hub = hub }
+
+    func enable(_ on: Bool) {
+        if on == !keys.isEmpty { return }
+        if on {
+            installHandler()
+            for (n, mods) in [(1, controlKey), (2, controlKey | shiftKey)] {
+                var ref: EventHotKeyRef?
+                let st = RegisterEventHotKey(UInt32(kVK_Tab), UInt32(mods), EventHotKeyID(signature: TabSwitcher.signature, id: UInt32(n)),
+                                             GetApplicationEventTarget(), 0, &ref)
+                if st == noErr, let k = ref { keys.append(k) } else { print("[tab] scorciatoia non disponibile", st) }
+            }
+        } else {
+            if poll != nil { cancel() }
+            for k in keys { UnregisterEventHotKey(k) }
+            keys = []
+        }
+    }
+
+    private func installHandler() {
+        if handler != nil { return }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
+            guard let event = event, let data = data else { return OSStatus(eventNotHandledErr) }
+            var id = EventHotKeyID()
+            let st = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                                       MemoryLayout<EventHotKeyID>.size, nil, &id)
+            guard st == noErr, id.signature == TabSwitcher.signature else { return OSStatus(eventNotHandledErr) }
+            let me = Unmanaged<TabSwitcher>.fromOpaque(data).takeUnretainedValue()
+            let back = id.id == 2
+            DispatchQueue.main.async { me.step(back ? -1 : 1) }
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+    }
+
+    private func step(_ delta: Int) {
+        guard let hub = hub, !hub.relocating else { return }
+        if poll == nil {
+            order = hub.switchOrder()
+            index = 0
+            began = Date()
+            guard order.count > 1 else { return }
+            let t = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in self?.check() }
+            RunLoop.main.add(t, forMode: .common)
+            poll = t
+        }
+        index = (index + delta + order.count) % order.count
+    }
+
+    // Al rilascio di ⌃ si conferma. Un colpo veloce cambia tab senza mostrare il riquadro.
+    private func check() {
+        if !CGEventSource.flagsState(.combinedSessionState).contains(.maskControl) { commit(); return }
+        if panel?.isVisible != true, Date().timeIntervalSince(began) > 0.14 { show() }
+    }
+
+    func commit() {
+        guard poll != nil, order.indices.contains(index) else { cancel(); return }
+        let id = order[index]
+        cancel()
+        hub?.select(id == Hub.deskID ? nil : id)
+    }
+
+    func cancel() {
+        poll?.invalidate()
+        poll = nil
+        panel?.orderOut(nil)
+    }
+
+    private func show() {
+        guard let hub = hub, let w = hub.barWindow else { return }
+        if panel == nil {
+            let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.level = .popUpMenu
+            p.hidesOnDeactivate = false
+            p.isReleasedWhenClosed = false
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel = p
+        }
+        guard let p = panel else { return }
+        let host = NSHostingView(rootView: SwitcherView(switcher: self).environmentObject(hub).preferredColorScheme(.dark))
+        p.contentView = host
+        let size = host.fittingSize
+        p.setFrame(NSRect(x: w.frame.midX - size.width / 2, y: w.frame.midY - size.height / 2, width: size.width, height: size.height), display: true)
+        p.orderFrontRegardless()
+    }
+}
+
+struct SwitcherView: View {
+    @ObservedObject var switcher: TabSwitcher
+    @EnvironmentObject var hub: Hub
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(Array(switcher.order.enumerated()), id: \.element) { i, id in
+                Group {
+                    if let inst = hub.instances.first(where: { $0.id == id }) {
+                        SwitcherItem(inst: inst, on: i == switcher.index)
+                    } else {
+                        SwitcherCell(title: "La mia scrivania", subtitle: "", on: i == switcher.index) {
+                            Image(systemName: "square.grid.2x2.fill").font(.system(size: 26)).foregroundColor(Theme.lime)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    switcher.index = i
+                    switcher.commit()
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 18).fill(Color(white: 0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Theme.border, lineWidth: 1))
+        .fixedSize()
+    }
+}
+
+struct SwitcherItem: View {
+    @ObservedObject var inst: Instance
+    let on: Bool
+
+    var body: some View {
+        let asleep = inst.app == nil
+        SwitcherCell(title: inst.title,
+                     subtitle: asleep ? "in pausa" : (inst.busy ? "al lavoro" : (inst.unread ? "ha finito" : (inst.kind == .app ? "" : inst.displayName))),
+                     on: on) {
+            AppIcon(inst: inst, size: 52)
+        }
+        .opacity(asleep ? 0.5 : 1)
+    }
+}
+
+struct SwitcherCell<Icon: View>: View {
+    let title: String
+    let subtitle: String
+    let on: Bool
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        VStack(spacing: 8) {
+            icon().frame(width: 52, height: 52)
+            VStack(spacing: 2) {
+                Text(title).font(.system(size: 12, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                Text(subtitle.isEmpty ? " " : subtitle).font(mono(9)).foregroundColor(Theme.muted)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 12)
+        .frame(width: 138)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(on ? 0.12 : 0)))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.lime.opacity(on ? 0.9 : 0), lineWidth: 1.5))
+    }
+}
+
 // MARK: barra in basso: server attivi
 
 struct ServerRow: View {
@@ -5552,6 +5947,7 @@ struct PlanciaApp: App {
                 Button("Sposta sullo schermo successivo") { hub.moveToNextScreen() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                 Divider()
+                Button("Tab usata prima  (⌃Tab)") { let o = hub.switchOrder(); if o.count > 1 { hub.select(o[1] == Hub.deskID ? nil : o[1]) } }
                 Button("La mia") { hub.selectIndex(0) }.keyboardShortcut("1")
                 Button("Tab 2") { hub.selectIndex(1) }.keyboardShortcut("2")
                 Button("Tab 3") { hub.selectIndex(2) }.keyboardShortcut("3")
