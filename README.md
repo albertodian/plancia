@@ -31,20 +31,32 @@ Plancia docks the **real** app windows, not web versions. The interface is in It
 
 GitHub is optional. Paste a personal access token in the GitHub column; it is stored in the macOS Keychain.
 
-### Claude API key (optional)
+### Model API key (optional)
 
-Bring your own key. It isn't in this repository and never needs to be in a file.
+Bring your own key, from the provider you prefer: Claude, OpenAI, Gemini, OpenRouter, or any endpoint compatible with the OpenAI format, including a model on your Mac (Ollama, LM Studio). Keys are not in this repository and never need to be in a file.
 
-1. Create a key in the [Claude Console](https://platform.claude.com/settings/keys). API credit is separate from a Claude subscription.
-2. In Plancia, open **Impostazioni** with the gear icon or ⌘, and paste the key.
-3. Plancia checks it with Anthropic, then stores it in the macOS Keychain. Choose a model and press **Invia una prova** to send a short test message, which uses a small amount of credit.
+1. Open **Impostazioni** with the gear icon or ⌘, and choose the provider.
+2. Paste the key. Plancia checks it with the provider, then stores it in the macOS Keychain.
+3. Choose a main model and a cheaper one for small jobs. **Invia una prova** sends a short test message.
 
-For now the key is used only for that check and test. **Rimuovi la chiave** deletes it from the Keychain; to revoke it, delete it in the Console too.
+A monthly cap covers all providers together. Plancia estimates the cost of each request before sending it and stops at the cap. Spend is calculated from token counts, so the provider's own billing page is the reference.
+
+## Automatic board
+
+Plancia keeps the board up to date by itself. You can turn this off in the settings.
+
+- **Da fare:** pull requests waiting for your review and recent issues assigned to you.
+- **In corso:** your open pull requests, plus local Codex and Claude Code chats, linked to their pull request or issue when it can be recognised.
+- **Fatto:** merged pull requests, closed issues, and chats that have been quiet for six hours.
+
+Each card shows whether Codex, Claude or both worked on it. A card you move by hand stays there until something new happens. Cloud chats leave no files on the Mac, so they appear only through their pull request.
+
+This runs locally and uses no credit. Optionally, a model can title chats and judge when they are finished. That sends an excerpt of the chat to the provider you chose, and it is off by default.
 
 ## Good to know
 
 - **Private macOS functions.** Listing desktops and moving apps between them uses undocumented SkyLight functions and a synthetic trackpad gesture. A macOS update can break this part.
-- **Your data stays on your Mac.** Tasks and profiles live in `~/Library/Application Support/Hub`. Plancia talks to GitHub and, if you add a key, to the Claude API directly, and to Codex and Claude Code through their own command-line tools.
+- **Your data stays on your Mac.** Tasks and profiles live in `~/Library/Application Support/Hub`. Plancia talks to GitHub and, if you add a key, to your chosen model provider directly, and to Codex and Claude Code through their own command-line tools.
 - **Closing a tab closes the app** docked in it.
 - Plancia is an independent project, not affiliated with OpenAI, Anthropic or GitHub.
 
