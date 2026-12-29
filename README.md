@@ -53,17 +53,19 @@ Each card shows whether Codex, Claude or both worked on it. A card you move by h
 
 This runs locally and uses no credit. Optionally, a model can title chats and judge when they are finished. That sends an excerpt of the chat to the provider you chose, and it is off by default.
 
-## New task
+## Chat with Plancia
 
-Press **Nuova task** in the top bar (or ⌘N), from any tab.
+The sidebar has a **Plancia** section above your projects, with a new chat and the saved ones. **Nuova task** in the top bar (or ⌘N) starts a new chat from any tab.
 
-1. **Write what to do.** With a model API key, Plancia recognises the project and the kind of work while you type.
-2. **Pick the project.** A project is a set of repositories, recognised by name. You can remove one or add another folder.
-3. **Build the workflow.** Add your open Codex and Claude tabs in the order you want, drag to reorder, and write what each one does. Save the workflow to reuse it.
+Write, or dictate with macOS dictation, what you want in plain words: *"on the shop, Claude designs the checkout, Codex connects the data, then Claude reviews it"*. Plancia prepares the task: title, project, repositories and who does what. You can change it by replying, start it, or keep it in *Da fare*. If the task is already on the board, it reuses that card.
 
-**Avvia** opens a new chat in the first tab with the request already typed. You press Return and follow it there. **Salva in Da fare** keeps the task and its workflow for later.
+- **Projects** are sets of repositories, recognised by name. You can also pick one from the menu.
+- **Workflows** can be saved by name and loaded again from the menu or by naming them in the chat.
+- **Modifica** opens the manual editor, where you reorder steps and choose repositories. Without a model API key, this editor replaces the chat.
 
-The card follows the chat from start to finish. Click a card to go back to its chat. Codex chats open through its documented link. Claude Desktop has no documented link for existing Code sessions, so depending on its version you may only land on the Claude tab.
+**Avvia** opens a new chat in the first tab with the request already typed. You press Return and follow it there. The card follows that chat from start to finish. Click a card to go back to its chat. Codex chats open through its documented link. Claude Desktop has no documented link for existing Code sessions, so depending on its version you may only land on the Claude tab.
+
+Each message sends the provider you chose the conversation, the names of your projects, repositories, tabs (with their account label) and saved workflows, your rules, and the titles of up to 50 open cards. Chats are saved only on your Mac.
 
 ### Workflows with more than one agent
 
