@@ -46,25 +46,30 @@ A monthly cap covers all providers together. Plancia estimates the cost of each 
 Plancia keeps the board up to date by itself. You can turn this off in the settings.
 
 - **Da fare:** pull requests waiting for your review and recent issues assigned to you.
-- **In corso:** your open pull requests, plus local Codex and Claude Code chats, linked to their pull request or issue when it can be recognised.
+- **In corso:** your open pull requests, plus local Codex and Claude Code chats, linked to their pull request, issue or existing card when it can be recognised.
 - **Fatto:** merged pull requests, closed issues, and chats that have been quiet for six hours.
 
 Each card shows whether Codex, Claude or both worked on it. A card you move by hand stays there until something new happens. Cloud chats leave no files on the Mac, so they appear only through their pull request.
 
 This runs locally and uses no credit. Optionally, a model can title chats and judge when they are finished. That sends an excerpt of the chat to the provider you chose, and it is off by default.
 
-## Handing off work
+## New task
 
-Write a job in the top field and press **Affida**, or use the same button on a card. Plancia proposes Codex or Claude based on the shares you set for each kind of work, your own rules and the remaining limits.
+Press **Nuova task** in the top bar (or ⌘N), from any tab.
 
-- **In the app (default).** Opens a new chat in the Codex or Claude tab, in the right project, with the request already typed. You press Return and follow it there. It works on the project folder you have open.
-- **In the background.** Runs without a chat, in a separate git worktree under `~/Library/Application Support/Hub/worktrees` and on a new `plancia/...` branch. You get a summary and the diff, and can ask the other agent for a review or push the branch.
+1. **Write what to do.** With a model API key, Plancia recognises the project and the kind of work while you type.
+2. **Pick the project.** A project is a set of repositories, recognised by name. You can remove one or add another folder.
+3. **Build the workflow.** Add your open Codex and Claude tabs in the order you want, drag to reorder, and write what each one does. Save the workflow to reuse it.
 
-### Combos
+**Avvia** opens a new chat in the first tab with the request already typed. You press Return and follow it there. **Salva in Da fare** keeps the task and its workflow for later.
 
-A combo is a sequence of steps shared by the two agents, for example *Codex builds, Claude reviews, Codex finishes*. The chat opens in the agent that does the first step. When it needs the other one, it calls it and gets the answer back in the same chat. You can edit combos and create new ones in the settings.
+The card follows the chat from start to finish. Click a card to go back to its chat. Codex chats open through its documented link. Claude Desktop has no documented link for existing Code sessions, so depending on its version you may only land on the Claude tab.
 
-To allow this, turn on **Codex e Claude si chiamano a vicenda**, then reopen both apps. Plancia adds itself as a local MCP server named `plancia`: a marked block in Codex's `config.toml`, with a backup of the original, and a user-level entry in Claude Code. Turning it off removes both.
+### Workflows with more than one agent
+
+The first agent leads. When a step belongs to another one, it calls it and gets the answer back in the same chat.
+
+To allow this, turn on **Le istanze si chiamano fra loro**, then reopen the apps. Plancia adds itself as a local MCP server named `plancia`: a marked block in Codex's `config.toml`, with a backup of the original, and a user-level entry in Claude Code. Turning it off removes both.
 
 The agent that gets called runs without asking you for confirmation. Codex keeps its own sandbox. Claude Code has none: when a step allows changes, it can edit files in the project and run its test and package scripts. An agent that was called can't call back.
 

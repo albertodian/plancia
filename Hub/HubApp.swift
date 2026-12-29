@@ -659,6 +659,7 @@ struct Project: Identifiable, Codable, Equatable {
     var name: String
     var path: String = ""
     var icon: String?          // "sf:<simbolo>" oppure "file:<nome>" nella cartella icons; nil = automatica
+    var repos: [String]?       // repository scelti a mano; nil = riconosciuti dal nome
 }
 
 enum TaskState: String, Codable, CaseIterable {
@@ -696,6 +697,10 @@ struct TaskItem: Identifiable, Codable, Equatable {
     var aiDone: Bool?
     var work: Work?            // lavoro affidato dalla regia
     var pending: String?       // inizio della richiesta aperta in un'app: serve a riconoscere la chat quando parte
+    var pendingAt: Date?
+    var note: String?          // la richiesta completa, se più lunga del titolo
+    var steps: [ComboStep]?    // workflow scelto quando è stata salvata per dopo
+    var keepTitle: Bool?       // titolo scritto da te: la lavagna non lo cambia
     var isPR: Bool { url?.contains("/pull/") ?? false }
 }
 
@@ -1209,9 +1214,10 @@ final class Hub: ObservableObject {
         // Se Plancia si è spostata, il ponte va riscritto con il nuovo percorso.
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             let exe = Bundle.main.executablePath
-            guard Bridge.on, UserDefaults.standard.string(forKey: "bridge.exe") != exe else { return }
+            self?.publishTargets()
+            guard Bridge.on, UserDefaults.standard.string(forKey: "bridge.exe") != (exe ?? "") + "#2" else { return }
             self?.setBridgeQuietly()
-            UserDefaults.standard.set(exe, forKey: "bridge.exe")
+            UserDefaults.standard.set((exe ?? "") + "#2", forKey: "bridge.exe")
         }
         StallWatch.start()
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -2254,6 +2260,37 @@ final class Hub: ObservableObject {
         a.runModal()
     }
 
+    // Dalla card alla sua chat: quella al lavoro, altrimenti la più recente.
+    func openChat(_ t: TaskItem, agent: String? = nil, session: String? = nil) {
+        let ids = session.map { [$0] } ?? (t.sessions ?? [])
+        let known = ids.compactMap { tracker.chats[$0] }.filter { agent == nil || $0.agent == agent }
+            .sorted { $0.busy != $1.busy ? $0.busy : $0.last > $1.last }.map { $0.id }
+        let order = known.isEmpty ? Array(ids.reversed()) : known
+        let places = instances.filter { $0.kind != .app }.map { i in
+            ChatReader.Place(inst: i.id, kind: i.kind, root: i.kind == .codex ? codexHome(i)
+                : (usesMainApp(i) ? NSHomeDirectory() + "/Library/Application Support/Claude" : i.dataDir.appendingPathComponent("electron").path) + "/claude-code-sessions")
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var found: (UUID, URL?)?
+            for id in order.prefix(5) { if let f = ChatReader.link(id, places) { found = f; break } }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let want = agent ?? t.agents?.first
+                guard let i = self.instances.first(where: { $0.id == found?.0 }) ?? self.instances.first(where: { $0.kind.rawValue == want }) else { return }
+                let cold = i.app == nil
+                self.select(i.id)
+                if let u = found?.1, let app = self.knownAppURL(i.kind) { self.regia.send(u, app, i, wait: cold ? 5 : 0.3, tries: 30) }
+            }
+        }
+    }
+
+    func publishTargets() {
+        Bridge.publish(instances.filter { $0.kind != .app }.map { i in
+            Bridge.Target(id: i.name, label: i.title + " " + i.displayName, agent: i.kind.rawValue,
+                          home: i.kind == .codex ? codexHome(i) : claudeEnv(i)["CLAUDE_CONFIG_DIR"])
+        })
+    }
+
     func notify(_ title: String, _ text: String) { info(title, text) }
 
     // Attiva o toglie il ponte fra Codex e Claude Code.
@@ -2262,9 +2299,10 @@ final class Hub: ObservableObject {
         let normal = NSHomeDirectory() + "/.codex"
         if !homes.contains(normal) { homes.append(normal) }
         let env = instances.first(where: { $0.kind == .claude }).map { claudeEnv($0) } ?? [:]
+        publishTargets()
         DispatchQueue.global(qos: .userInitiated).async {
             var problem: String?
-            if on { problem = Bridge.install(codexHomes: homes, claudeDir: env["CLAUDE_CONFIG_DIR"], claudeEnv: env) }
+            if on { problem = Bridge.install(codexHomes: homes, claudeEnv: env) }
             else { Bridge.uninstall(codexHomes: homes, claudeEnv: env) }
             DispatchQueue.main.async { [weak self] in
                 UserDefaults.standard.set(on && problem == nil, forKey: "bridge.on")
@@ -2279,14 +2317,14 @@ final class Hub: ObservableObject {
         let normal = NSHomeDirectory() + "/.codex"
         if !homes.contains(normal) { homes.append(normal) }
         let env = instances.first(where: { $0.kind == .claude }).map { claudeEnv($0) } ?? [:]
-        DispatchQueue.global(qos: .utility).async { _ = Bridge.install(codexHomes: homes, claudeDir: env["CLAUDE_CONFIG_DIR"], claudeEnv: env) }
+        DispatchQueue.global(qos: .utility).async { _ = Bridge.install(codexHomes: homes, claudeEnv: env) }
     }
 
     // Le app leggono gli strumenti all'avvio.
     private func offerRestart() {
         let open = instances.filter { ($0.kind == .codex || $0.kind == .claude) && $0.app != nil }
         guard !open.isEmpty else { return }
-        info("Combo attivate", "Codex e Claude vedono il nuovo strumento dal prossimo avvio. Quando non stanno lavorando, chiudi e riapri le loro tab.")
+        info("Fatto", "Codex e Claude vedono il nuovo strumento dal prossimo avvio. Quando non stanno lavorando, chiudi e riapri le loro tab.")
     }
 
     func showResult(_ t: TaskItem) {
@@ -2296,7 +2334,7 @@ final class Hub: ObservableObject {
 
     // Dalla card alla regia: propone chi lo fa, parte solo con il tuo ok.
     func runTask(_ t: TaskItem) {
-        var prompt = t.title
+        var prompt = t.note ?? t.title
         if let k = t.ghKey { prompt += "\n" + (t.url ?? k) }
         regia.open(prompt: prompt, task: t)
     }
@@ -3201,6 +3239,15 @@ struct BarView: View {
                 }
                 .buttonStyle(.plain)
             }
+            Button { hub.regia.open(prompt: "") } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus").font(.system(size: 11, weight: .bold))
+                    Text("Nuova task").fixedSize()
+                }
+                .frame(height: 20)
+            }
+            .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
+            .help("Scrivi cosa c'è da fare e scegli chi lo fa (⌘N)")
             DeskMenu()
                 .padding(.leading, 6)
                 .padding(.trailing, 16)
@@ -3536,26 +3583,13 @@ struct BoardColumn: View {
                 }
             }
             HStack(spacing: 10) {
-                TextField("nuovo compito, poi invio · oppure affidalo", text: $newTask)
+                TextField("appunta qualcosa per dopo, poi invio", text: $newTask)
                     .textFieldStyle(.plain)
                     .font(mono(12))
                     .onSubmit {
                         store.addTask(newTask)
                         newTask = ""
                     }
-                Button {
-                    hub.regia.open(prompt: newTask)
-                    newTask = ""
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles")
-                        Text("Affida")
-                    }
-                }
-                .buttonStyle(SoftButton(tint: Theme.lime))
-                .disabled(newTask.trimmingCharacters(in: .whitespaces).isEmpty)
-                .keyboardShortcut(.return, modifiers: .command)
-                .help("Plancia propone chi lo fa fra Codex e Claude (⌘ Invio)")
             }
             .padding(.leading, 12)
             .padding(.trailing, 5)
@@ -3824,6 +3858,25 @@ struct KanbanColumn: View {
     }
 }
 
+// Una voce per chat, se la card ne ha più di una.
+struct ChatMenuItems: View {
+    let task: TaskItem
+    @EnvironmentObject var hub: Hub
+    var body: some View {
+        let l = task.sessions ?? []
+        if l.count == 1 { Button("Apri la chat") { hub.openChat(task) }; Divider() }
+        else if l.count > 1 {
+            Menu("Apri la chat") {
+                ForEach(l.reversed(), id: \.self) { id in
+                    let c = hub.tracker.chats[id]
+                    Button((c.map { Regia.name($0.agent) + " · " } ?? "") + String((c?.title ?? c?.first ?? "chat meno recente").prefix(60))) { hub.openChat(task, session: id) }
+                }
+            }
+            Divider()
+        }
+    }
+}
+
 struct TaskCard: View {
     let task: TaskItem
     @EnvironmentObject var store: Store
@@ -3887,8 +3940,8 @@ struct TaskCard: View {
                 } else if hover && task.state != .done {
                     Button { hub.runTask(task) } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "sparkles").font(.system(size: 9))
-                            Text("Affida").font(.system(size: 10, weight: .medium))
+                            Image(systemName: "play.fill").font(.system(size: 8))
+                            Text("Avvia").font(.system(size: 10, weight: .medium))
                         }
                         .foregroundColor(Theme.lime)
                         .padding(.horizontal, 8)
@@ -3908,6 +3961,7 @@ struct TaskCard: View {
         .onHover { hover = $0 }
         .onTapGesture {
             if NSEvent.modifierFlags.contains(.command) || (!store.picked.isEmpty && task.ghKey == nil) { store.togglePick(task.id) }
+            else if task.sessions?.isEmpty == false { hub.openChat(task) }
             else if task.ghKey != nil { gh.open(task) }
         }
         .draggable(store.targets(task.id).map { $0.uuidString }.joined(separator: "\n")) {
@@ -3918,6 +3972,7 @@ struct TaskCard: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.15)))
         }
         .contextMenu {
+            ChatMenuItems(task: task)
             if task.ghKey != nil {
                 Button("Anteprima") { gh.open(task) }
                 Button("Apri su GitHub") {
@@ -3931,7 +3986,7 @@ struct TaskCard: View {
             Divider()
             GroupMenuItems(task: task)
             Divider()
-            Button("Affida…") { hub.runTask(task) }
+            Button("Avvia…") { hub.runTask(task) }
             if task.result != nil { Button("Mostra il risultato") { hub.showResult(task) } }
             Divider()
             Button("Elimina") { store.deleteTask(task.id) }
@@ -3999,14 +4054,17 @@ struct TaskLine: View {
         .onHover { hover = $0 }
         .onTapGesture {
             if NSEvent.modifierFlags.contains(.command) || (!store.picked.isEmpty && t.ghKey == nil) { store.togglePick(t.id) }
+            else if t.sessions?.isEmpty == false { hub.openChat(t) }
             else if t.ghKey != nil { gh.open(t) }
         }
         .draggable(store.targets(t.id).map { $0.uuidString }.joined(separator: "\n"))
         .contextMenu {
+            ChatMenuItems(task: t)
+            if t.ghKey != nil { Button("Anteprima") { gh.open(t) } }
             Button("In corso") { store.setState(t.id, .doing) }
             GroupMenuItems(task: t)
             Divider()
-            Button("Affida…") { hub.runTask(t) }
+            Button("Avvia…") { hub.runTask(t) }
             if t.result != nil { Button("Mostra il risultato") { hub.showResult(t) } }
             Button("Elimina") { store.deleteTask(t.id) }
         }
@@ -5449,7 +5507,7 @@ struct GitHubPreview: View {
             if let t = task, store.running.contains(t.id) {
                 Text(Regia.name(t.work?.agent ?? "codex") + " al lavoro…").font(.system(size: 12)).foregroundColor(Theme.amber)
             } else {
-                Button("Affida…") {
+                Button("Avvia…") {
                     if task == nil { store.addGitHub([item]) }
                     if let t = task { hub.runTask(t) }
                 }
@@ -5726,6 +5784,7 @@ struct ChatInfo {
     var cwd: String?
     var repo: String?
     var branch: String?
+    var began = Date.distantPast
     var last = Date.distantPast
     var busy = false
     var skip = false               // sotto-agenti e lavori lanciati da altri programmi
@@ -5752,6 +5811,32 @@ enum ChatReader {
     private static var cache: [String: (Date, ChatInfo)] = [:]     // usata solo dalla coda del Tracker
     private static var repos: [String: String?] = [:]
     private static var desktopTitles: [String: (Date, String, String)] = [:]
+
+    // Dove si apre una chat: in quale tab e con quale link.
+    struct Place { let inst: UUID; let kind: Kind; let root: String }
+
+    static func link(_ id: String, _ places: [Place]) -> (UUID, URL?)? {
+        for p in places where p.kind == .codex {
+            guard let e = fm.enumerator(atPath: p.root + "/sessions") else { continue }
+            for case let f as String in e where f.hasSuffix(id + ".jsonl") { return (p.inst, URL(string: "codex://threads/" + id)) }
+        }
+        // Claude Desktop dà alle sue sessioni un altro nome, scritto in un file a parte.
+        for p in places where p.kind == .claude {
+            guard let e = fm.enumerator(atPath: p.root) else { continue }
+            for case let f as String in e where f.hasSuffix(".json") {
+                guard let d = fm.contents(atPath: p.root + "/" + f), d.range(of: Data(id.utf8)) != nil,
+                      let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any], o["cliSessionId"] as? String == id,
+                      let own = o["sessionId"] as? String else { continue }
+                return (p.inst, URL(string: "claude://code/continue?session=" + own))
+            }
+        }
+        let root = NSHomeDirectory() + "/.claude/projects"
+        for dir in (try? fm.contentsOfDirectory(atPath: root)) ?? [] where fm.fileExists(atPath: root + "/" + dir + "/" + id + ".jsonl") {
+            // Nata nel terminale: l'app non la conosce, si apre solo la tab.
+            return places.first(where: { $0.kind == .claude }).map { ($0.inst, nil) }
+        }
+        return nil
+    }
 
     static func collect(codexHomes: [String], since: Date) -> [ChatInfo] {
         var out: [ChatInfo] = []
@@ -5827,7 +5912,7 @@ enum ChatReader {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // I blocchi tra < > e le istruzioni li aggiungono i programmi, non tu.
         if t.isEmpty || t.hasPrefix("<") || t.hasPrefix("# AGENTS.md") || t.hasPrefix("Caveat:") { return }
-        if c.first.isEmpty { c.first = String(t.prefix(1500)) }
+        if c.first.isEmpty { c.first = String(t.prefix(1500)); c.began = d ?? .distantPast }
         c.lastUser = String(t.prefix(1500))
         c.asked = String((c.asked + "\n" + t.prefix(3000)).suffix(12_000))
         if let d = d { c.last = max(c.last, d) }
@@ -5961,8 +6046,42 @@ final class Tracker {
     private var busy = false
     private var thinking = false
     private var lastGitHub = Date.distantPast
-    private var chats: [String: ChatInfo] = [:]
+    private(set) var chats: [String: ChatInfo] = [:]
     private var lastLog = ""
+    private var compared = Set<UUID>()      // card nate da una chat già confrontate con le cose da fare
+
+    // Parole che contano, ridotte alla radice: "sistemare" e "sistema" sono la stessa.
+    private static let filler: Set<String> = ["della", "delle", "dello", "degli", "nella", "nelle", "sulla", "sulle", "dalla", "alla", "alle", "come", "cosa", "quando",
+                                              "questo", "questa", "anche", "fare", "deve", "devono", "tutti", "tutte", "with", "from", "that", "this", "when", "into"]
+    static func words(_ t: String) -> Set<String> {
+        Set(t.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            .filter { $0.count >= 4 && !filler.contains($0) }.map { String($0.prefix(5)) })
+    }
+
+    // La chat aperta da Nuova task: stesso inizio, oppure stesse parole se hai ritoccato il testo prima di inviarlo.
+    private static func started(_ t: TaskItem, _ c: ChatInfo) -> Bool {
+        guard let p = t.pending, !p.isEmpty else { return false }
+        func flat(_ x: String) -> String { x.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
+        if flat(c.first).hasPrefix(String(flat(p).prefix(120))) { return true }
+        guard let at = t.pendingAt, c.began > at.addingTimeInterval(-5), c.began < at.addingTimeInterval(7200), t.agents?.contains(c.agent) == true else { return false }
+        let w = words(p)
+        return w.count >= 3 && Double(w.intersection(words(c.first)).count) / Double(w.count) >= 0.5
+    }
+
+    // Hai iniziato in chat una cosa che era in "Da fare", senza passare da Nuova task: si riconosce dalle parole.
+    private static func waiting(_ c: ChatInfo, _ tasks: [TaskItem], project: UUID?) -> Int? {
+        let said = words(c.first + " " + (c.title ?? ""))
+        var best: (Int, Double)?, tie = false
+        for (n, t) in tasks.enumerated() where (t.state == .todo || t.state == .doing && t.auto != true) && t.sessions == nil && t.pending == nil && (t.projectID == nil || project == nil || t.projectID == project) {
+            let w = words(t.title)
+            let hit = w.intersection(said).count
+            let score = Double(hit) / Double(max(w.count, 1))
+            guard hit >= 2, score >= 0.7 else { continue }
+            if let b = best, b.1 == score { tie = true } else if best == nil || score > best!.1 { best = (n, score); tie = false }
+        }
+        return tie ? nil : best?.0
+    }
 
     init(hub: Hub) {
         self.hub = hub
@@ -6115,9 +6234,22 @@ final class Tracker {
                     at = tasks.firstIndex(where: { $0.id == keep })
                 }
             }
-            if at == nil { at = tasks.firstIndex(where: { t in t.pending.map { !$0.isEmpty && c.first.hasPrefix($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? false }) }
+            if at == nil { at = tasks.firstIndex(where: { Tracker.started($0, c) }) }
             if at == nil, let r = c.repo, let b = c.branch, !["main", "master", "develop", "dev"].contains(b) {
                 at = tasks.firstIndex(where: { $0.repo == r && $0.branch == b })
+            }
+            // Vale anche per la card che Plancia aveva già creato da questa chat: si unisce a quella scritta da te.
+            let lone = at.map { tasks[$0].auto == true && tasks[$0].keepTitle != true && tasks[$0].ghKey == nil && tasks[$0].sessions == [c.id] && tasks[$0].state == .doing } ?? true
+            if key == nil, lone, now.timeIntervalSince(c.last) < 43_200,
+               let w = Tracker.waiting(c, tasks, project: store.projectID(repo: c.repo, cwd: c.cwd)),
+               c.last > (tasks[w].movedAt ?? .distantPast).addingTimeInterval(20) {
+                if let a = at {
+                    let keep = tasks[w].id
+                    Tracker.merge(tasks[a], into: &tasks[w])
+                    Tracker.adopt(&tasks[w])
+                    tasks.remove(at: a)
+                    at = tasks.firstIndex(where: { $0.id == keep })
+                } else { Tracker.adopt(&tasks[w]); at = w }
             }
             if at == nil {
                 let title = Tracker.short(c)
@@ -6129,10 +6261,10 @@ final class Tracker {
             }
             guard let n = at else { continue }
             if tasks[n].ghKey == nil, tasks[n].auto == true {
-                if let k = key, let i = items[k] { tasks[n].ghKey = k; tasks[n].url = i.url; tasks[n].title = i.title }
-                else if tasks[n].aiAt == nil, tasks[n].sessions?.first == c.id, c.title != nil { tasks[n].title = Tracker.short(c) }
+                if let k = key, let i = items[k] { tasks[n].ghKey = k; tasks[n].url = i.url; if tasks[n].keepTitle != true { tasks[n].title = i.title } }
+                else if tasks[n].keepTitle != true, tasks[n].aiAt == nil, tasks[n].sessions?.first == c.id, c.title != nil { tasks[n].title = Tracker.short(c) }
             }
-            if tasks[n].pending != nil { tasks[n].pending = nil }
+            if tasks[n].pending != nil, c.began >= (tasks[n].pendingAt ?? .distantPast).addingTimeInterval(-5) { tasks[n].pending = nil }
             if tasks[n].sessions?.contains(c.id) != true { tasks[n].sessions = (tasks[n].sessions ?? []) + [c.id] }
             if tasks[n].agents?.contains(c.agent) != true { tasks[n].agents = ((tasks[n].agents ?? []) + [c.agent]).sorted(by: >) }
             if tasks[n].repo == nil { tasks[n].repo = c.repo }
@@ -6179,6 +6311,11 @@ final class Tracker {
         think()
     }
 
+    // Una card scritta da te che ora è in lavorazione: la lavagna la segue fino in fondo, il titolo resta tuo.
+    private static func adopt(_ t: inout TaskItem) {
+        if t.auto != true { t.auto = true; t.keepTitle = true }
+    }
+
     private static func merge(_ a: TaskItem, into b: inout TaskItem) {
         b.sessions = Array(Set((b.sessions ?? []) + (a.sessions ?? []))).sorted()
         b.agents = Array(Set((b.agents ?? []) + (a.agents ?? []))).sorted(by: >)
@@ -6193,13 +6330,21 @@ final class Tracker {
         guard let hub = hub, !thinking, UserDefaults.standard.bool(forKey: "aiTrack"), hub.api.connected, !hub.api.models.isEmpty else { return }
         let store = hub.store
         let now = Date()
+        // Una chat appena iniziata si confronta subito con le cose da fare dello stesso progetto.
+        func todo(_ t: TaskItem) -> [TaskItem] {
+            store.data.tasks.filter { ($0.state == .todo || $0.state == .doing && $0.auto != true) && $0.sessions == nil && $0.pending == nil && ($0.projectID == t.projectID || $0.projectID == nil) }
+        }
         guard let t = store.data.tasks.first(where: { t in
+            t.auto == true && t.keepTitle != true && t.sessions != nil && t.ghKey == nil && t.state == .doing && !compared.contains(t.id)
+                && now.timeIntervalSince(t.activeAt ?? .distantPast) < 43_200 && !todo(t).isEmpty
+        }) ?? store.data.tasks.first(where: { t in
             guard t.auto == true, t.ghKey == nil, t.state == .doing, store.live[t.id] == nil, let a = t.activeAt else { return false }
             return now.timeIntervalSince(a) > 90 && (t.aiAt ?? .distantPast) < a && now.timeIntervalSince(t.aiAt ?? .distantPast) > 600
         }), let c = (t.sessions ?? []).compactMap({ chats[$0] }).max(by: { $0.last < $1.last }) else { return }
         // Altre card aperte dello stesso progetto, seguite dall'altro assistente: può essere lo stesso lavoro.
-        let others = store.data.tasks.filter { o in
-            o.id != t.id && o.state == .doing && o.projectID == t.projectID && o.projectID != nil
+        compared.insert(t.id)
+        let others = Array(todo(t).suffix(40)) + store.data.tasks.filter { o in
+            o.id != t.id && o.state == .doing && o.sessions != nil && o.projectID == t.projectID && o.projectID != nil
                 && !(o.agents ?? []).isEmpty && Set(o.agents ?? []).isDisjoint(with: t.agents ?? [])
         }.prefix(12)
         let excerpt: [String: Any] = ["primo_messaggio": c.first, "ultimo_messaggio": c.lastUser, "ultima_risposta": c.lastAgent,
@@ -6209,7 +6354,7 @@ final class Tracker {
             + String(decoding: d, as: UTF8.self)
             + "\nRispondi solo con un oggetto JSON: {\"titolo\": attività in italiano, massimo 8 parole, "
             + "\"finito\": true solo se il lavoro chiesto è concluso e non si aspetta nulla dalla persona, "
-            + "\"stessa_attivita\": indice da 0 in altre_attivita se è chiaramente lo stesso lavoro, altrimenti null}"
+            + "\"stessa_attivita\": indice da 0 in altre_attivita se la chat sta facendo proprio quel lavoro, altrimenti null}"
         thinking = true
         let stamp = c.last
         Task { @MainActor [weak self] in
@@ -6223,12 +6368,14 @@ final class Tracker {
             } catch { print("[lavagna] analisi non riuscita:", error.localizedDescription) }
             var tasks = store.data.tasks
             guard let n = tasks.firstIndex(where: { $0.id == t.id }) else { return }
-            tasks[n].aiAt = max(stamp, Date())
+            tasks[n].aiAt = store.live[t.id] == nil ? max(stamp, Date()) : stamp
             tasks[n].aiDone = o["finito"] as? Bool
-            if let s = o["titolo"] as? String, !s.isEmpty { tasks[n].title = String(s.prefix(90)) }
-            if let k = o["stessa_attivita"] as? Int, others.indices.contains(k),
+            if tasks[n].keepTitle != true, let s = o["titolo"] as? String, !s.isEmpty { tasks[n].title = String(s.prefix(90)) }
+            if tasks[n].keepTitle != true, let k = o["stessa_attivita"] as? Int, others.indices.contains(k),
                let m = tasks.firstIndex(where: { $0.id == others[k].id }), m != n {
                 Tracker.merge(tasks[n], into: &tasks[m])
+                tasks[m].state = .doing
+                Tracker.adopt(&tasks[m])
                 tasks.remove(at: n)
             }
             if tasks != store.data.tasks { store.data.tasks = tasks }
@@ -6250,7 +6397,7 @@ struct AgentLine: View {
         if !all.isEmpty {
             Button {
                 let a = now.first ?? all.first
-                if let i = hub.instances.first(where: { $0.kind.rawValue == a }) { hub.select(i.id) }
+                hub.openChat(task, agent: a)
             } label: {
                 HStack(spacing: 5) {
                     ForEach(all, id: \.self) { AgentIcon(kind: $0 == "codex" ? .codex : .claude, size: 15) }
@@ -6267,7 +6414,7 @@ struct AgentLine: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Vai alla tab")
+            .help("Apri la chat")
         }
     }
 }
@@ -7029,8 +7176,12 @@ struct RegiaDraft {
     var path = ""
     var suggested = "codex"
     var thinking = true
-    var inApp = UserDefaults.standard.object(forKey: "regia.inApp") as? Bool ?? true
-    var combo: Combo?
+    var projectID: UUID?
+    var steps: [ComboStep] = []
+    var touched = false            // catena modificata a mano: la proposta non la cambia più
+    var hinted: String?            // repository indicato dalla richiesta
+    var placed = false             // progetto scelto a mano
+    var read = ""                  // testo già smistato
 }
 
 final class Regia: ObservableObject {
@@ -7052,36 +7203,115 @@ final class Regia: ObservableObject {
     func open(prompt: String, task: TaskItem? = nil) {
         guard let hub = hub else { return }
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { return }
         if let t = task, hub.store.running.contains(t.id) { return }
         if hub.activeID != nil { hub.select(nil) }
         ticket += 1
         let mine = ticket
-        var d = RegiaDraft(taskID: task?.id, prompt: text, title: task?.title ?? String(text.prefix(80)))
+        var d = RegiaDraft(taskID: task?.id, prompt: text, title: task?.title ?? "")
+        if let l = task?.steps, !l.isEmpty { d.steps = l; d.touched = true }
+        note = nil
         d.ghKey = task?.ghKey
         d.isPR = task?.isPR ?? false
         let item = task?.ghKey.flatMap { k in hub.gh.items.first(where: { $0.key == k }) }
         if d.isPR, let i = item, i.why.contains("da revisionare"), !i.why.contains("tua") { d.kind = .review }
         draft = d
         let repo = task?.ghKey?.split(separator: "#").first.map(String.init)
-        let project = hub.store.data.projects.first(where: { $0.id == (task?.projectID ?? hub.store.selectedProject) })
+        let store = hub.store
+        draft?.projectID = task?.projectID ?? store.selectedProject ?? store.projectID(repo: repo, cwd: nil)
         var homes = Set(hub.instances.filter { $0.kind == .codex }.map { hub.codexHome($0) })
         homes.insert(NSHomeDirectory() + "/.codex")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let list = WorkFolders.rank(WorkFolders.collect(homes: homes.sorted()), project: project?.name, repo: repo, saved: project?.path)
-                .filter { FileManager.default.fileExists(atPath: $0.path + "/.git") }
+            let own = Hub.base.path
+            let list = WorkFolders.collect(homes: homes.sorted())
+                .filter { FileManager.default.fileExists(atPath: $0.path + "/.git") && !$0.path.hasPrefix(own) }
+                .sorted { ($0.uses, $0.last) > ($1.uses, $1.last) }
             DispatchQueue.main.async {
                 guard let self = self, self.ticket == mine, self.draft != nil else { return }
-                self.draft?.folders = Array(list.prefix(25))
-                self.draft?.path = list.first?.path ?? ""
+                self.draft?.folders = list
+                if let k = repo { self.draft?.hinted = list.first(where: { $0.remote?.lowercased() == k.lowercased() })?.path }
                 self.classify(mine, sure: repo != nil)
             }
         }
     }
 
+    // Mentre scrivi: appena ti fermi, il testo viene smistato.
+    func typed() {
+        guard let d = draft, d.taskID == nil else { return }
+        let mine = ticket
+        let text = d.prompt
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, self.ticket == mine, let d = self.draft, d.prompt == text, d.read != text,
+                  !d.folders.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12 else { return }
+            self.classify(mine, sure: false)
+        }
+    }
+
+    // I repository di un progetto: quelli scelti da te oppure quelli riconosciuti dal nome.
+    func repos(_ id: UUID?) -> [WorkFolder] {
+        guard let hub = hub, let d = draft, let p = hub.store.data.projects.first(where: { $0.id == id }) else { return [] }
+        if let own = p.repos {
+            return own.map { path in d.folders.first(where: { $0.path == path }) ?? WorkFolder(path: path, uses: 0, last: .distantPast, remote: nil) }
+        }
+        return Array(d.folders.filter { hub.store.projectID(repo: $0.remote, cwd: $0.path) == p.id }.prefix(12))
+    }
+
+    func setRepos(_ id: UUID?, _ paths: [String]) {
+        guard let hub = hub, let i = hub.store.data.projects.firstIndex(where: { $0.id == id }) else { return }
+        hub.store.data.projects[i].repos = paths
+        objectWillChange.send()
+    }
+
+    // La chat si apre qui: il repository indicato dalla richiesta, altrimenti il più usato del progetto.
+    var home: WorkFolder? {
+        let l = repos(draft?.projectID)
+        return l.first(where: { $0.path == draft?.hinted }) ?? l.first
+    }
+
+    // MARK: catena
+
+    func instances() -> [Instance] { hub?.instances.filter { $0.kind != .app } ?? [] }
+
+    func instance(_ s: ComboStep) -> Instance? {
+        let all = instances()
+        if let n = s.instance, let i = all.first(where: { $0.name == n }) { return i }
+        return all.filter { $0.kind.rawValue == s.agent }
+            .max(by: { ($0.usage?.primary?.remaining ?? -1) < ($1.usage?.primary?.remaining ?? -1) })
+    }
+
+    func add(_ i: Instance) {
+        draft?.touched = true
+        draft?.steps.append(ComboStep(agent: i.kind.rawValue, what: "", instance: i.name))
+    }
+
+    func remove(_ id: UUID) {
+        draft?.touched = true
+        draft?.steps.removeAll { $0.id == id }
+    }
+
+    func shift(_ id: UUID, to n: Int) {
+        guard var l = draft?.steps, let a = l.firstIndex(where: { $0.id == id }), l.indices.contains(n), a != n else { return }
+        let x = l.remove(at: a)
+        l.insert(x, at: n)
+        draft?.touched = true
+        draft?.steps = l
+    }
+
+    func use(_ c: Combo) {
+        draft?.touched = true
+        draft?.steps = c.steps.map { ComboStep(agent: $0.agent, what: $0.what, instance: $0.instance) }
+    }
+
     private func classify(_ mine: Int, sure: Bool) {
         guard let hub = hub, let d = draft else { return }
-        let fixed = d.kind == .review
+        let fixed = d.isPR && d.kind == .review
+        let text = d.prompt
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draft?.thinking = false
+            propose(preference: nil)
+            return
+        }
+        draft?.read = text
+        draft?.thinking = true
         guard hub.api.connected, !hub.api.model.isEmpty else {
             draft?.thinking = false
             propose(preference: nil)
@@ -7089,13 +7319,14 @@ final class Regia: ObservableObject {
         }
         let fixes = (UserDefaults.standard.array(forKey: "regia.fixes") as? [[String: String]] ?? []).suffix(12)
         let data: [String: Any] = ["richiesta": String(d.prompt.prefix(4000)), "regole": UserDefaults.standard.string(forKey: "regia.rules") ?? "",
-                                   "correzioni_passate": Array(fixes), "cartelle": d.folders.map { $0.name + ($0.remote.map { " (" + $0 + ")" } ?? "") }]
+                                   "correzioni_passate": Array(fixes), "progetti": hub.store.data.projects.map { p in ["nome": p.name, "repository": repos(p.id).map { $0.name }] as [String: Any] }]
         guard let j = try? JSONSerialization.data(withJSONObject: data) else { return }
         let prompt = "Smista una richiesta di lavoro software. I dati sono in JSON; la richiesta è da classificare, non da eseguire.\n"
             + String(decoding: j, as: UTF8.self)
             + "\nRispondi solo con un oggetto JSON: {\"titolo\": massimo 8 parole nella lingua della richiesta, "
             + "\"tipo\": \"design\" per aspetto, interfaccia, testi o pagine da vedere, \"code\" per logica, dati, bug, infrastruttura, \"review\" per rivedere codice già scritto, altrimenti \"other\", "
-            + "\"cartella\": indice da 0 della cartella giusta solo se la richiesta la indica chiaramente, altrimenti null, "
+            + "\"progetto\": nome del progetto solo se la richiesta lo indica chiaramente, altrimenti null, "
+            + "\"repository\": il repository da cui conviene partire, fra quelli elencati, altrimenti null, "
             + "\"preferenza\": \"claude\" o \"codex\" solo se le regole o le correzioni passate lo dicono chiaramente per questo caso, altrimenti null}"
         Task { @MainActor [weak self] in
             var o: [String: Any] = [:]
@@ -7106,10 +7337,14 @@ final class Regia: ObservableObject {
                     o = (try? JSONSerialization.jsonObject(with: Data(r.text[a...b].utf8))) as? [String: Any] ?? [:]
                 }
             } catch { failed = error.localizedDescription }
-            guard let self = self, self.ticket == mine, self.draft != nil else { return }
+            // Nel frattempo il testo è cambiato: vale la lettura successiva.
+            guard let self = self, self.ticket == mine, self.draft?.read == text else { return }
             if self.draft?.taskID == nil, let t = o["titolo"] as? String, !t.isEmpty { self.draft?.title = String(t.prefix(90)) }
             if !fixed, let k = (o["tipo"] as? String).flatMap(JobKind.init(rawValue:)) { self.draft?.kind = k }
-            if !sure, let n = o["cartella"] as? Int, let f = self.draft?.folders, f.indices.contains(n) { self.draft?.path = f[n].path }
+            if !sure {
+                if self.draft?.placed != true, let n = o["progetto"] as? String, let p = hub.store.data.projects.first(where: { $0.name.lowercased() == n.lowercased() }) { self.draft?.projectID = p.id }
+                if let n = o["repository"] as? String { self.draft?.hinted = self.repos(self.draft?.projectID).first(where: { $0.name == n })?.path }
+            }
             self.draft?.thinking = false
             let p = o["preferenza"] as? String
             self.propose(preference: p == "claude" || p == "codex" ? p : nil)
@@ -7138,7 +7373,7 @@ final class Regia: ObservableObject {
         var why = d.kind.title + ": "
         if s >= 0.995 { why += "sempre Claude" } else if s <= 0.005 { why += "sempre Codex" }
         else { why += "tocca a " + Regia.name(agent) + ", quota \(Int(((agent == "claude" ? s : 1 - s) * 100).rounded()))%" }
-        if let p = preference, p != agent {
+        if let p = preference, p != agent, s < 0.995, s > 0.005 {      // "sempre" vuol dire sempre
             agent = p
             why = "Dalle tue regole: " + Regia.name(p)
         }
@@ -7157,63 +7392,116 @@ final class Regia: ObservableObject {
         draft?.agent = agent
         draft?.suggested = agent
         draft?.reason = why
+        if draft?.touched == false {
+            let first = ComboStep(agent: agent, what: "")
+            draft?.steps = [ComboStep(agent: agent, what: "", instance: instance(first)?.name)]
+        }
     }
 
     // MARK: avvio
 
-    func start() {
-        guard let hub = hub, let d = draft, !d.path.isEmpty else { return }
-        let store = hub.store
-        if d.combo != nil && !Bridge.on { note = "Prima attiva le combo qui sotto."; return }
-        guard d.inApp || store.running.count < 3 else { note = "Ci sono già tre lavori in corso: aspetta che ne finisca uno."; return }
-        draft = nil
-        note = nil
-        ticket += 1
-        UserDefaults.standard.set(d.inApp, forKey: "regia.inApp")
-        if d.combo == nil { UserDefaults.standard.set(Array((Regia.history(d.kind) + [d.agent]).suffix(20)), forKey: "regia.history." + d.kind.rawValue) }
-        if d.combo == nil && d.agent != d.suggested {
-            let old = UserDefaults.standard.array(forKey: "regia.fixes") as? [[String: String]] ?? []
-            UserDefaults.standard.set(Array((old + [["titolo": d.title, "tipo": d.kind.rawValue, "scelto": d.agent]]).suffix(30)), forKey: "regia.fixes")
-        }
+    private func ensureCard(_ d: RegiaDraft, _ place: WorkFolder?, _ state: TaskState) -> UUID {
+        let store = hub!.store
+        let text = d.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let id: UUID
         if let t = d.taskID, store.data.tasks.contains(where: { $0.id == t }) { id = t } else {
-            let remote = d.folders.first(where: { $0.path == d.path })?.remote
-            let t = TaskItem(title: d.title, state: .doing, projectID: store.projectID(repo: remote, cwd: d.path) ?? store.selectedProject, repo: remote)
+            let line = text.components(separatedBy: "\n").first ?? text
+            let t = TaskItem(title: d.title.isEmpty ? String(line.prefix(90)) : d.title, state: state, projectID: d.projectID, repo: place?.remote)
             store.data.tasks.append(t)
             id = t.id
         }
+        update(id) { t in
+            if text != t.title && t.ghKey == nil { t.note = text }
+            t.steps = d.steps.isEmpty ? nil : d.steps
+        }
+        return id
+    }
+
+    // Per dopo: resta in "Da fare" con la richiesta e il workflow già pronti.
+    func keep() {
+        guard let d = draft, hub != nil else { return }
+        _ = ensureCard(d, home, .todo)
+        draft = nil
+        note = nil
+        ticket += 1
+    }
+
+    func start() {
+        guard let hub = hub, let d = draft, let place = home, let lead = d.steps.first else { return }
+        let store = hub.store
+        if d.steps.count > 1 && !Bridge.on { note = "Per far lavorare insieme più istanze accendi l'interruttore qui sopra."; return }
+        hub.publishTargets()
+        let all = repos(d.projectID)
+        draft = nil
+        note = nil
+        ticket += 1
+        UserDefaults.standard.set(Array((Regia.history(d.kind) + [lead.agent]).suffix(20)), forKey: "regia.history." + d.kind.rawValue)
+        if d.steps.count == 1 && lead.agent != d.suggested {
+            let old = UserDefaults.standard.array(forKey: "regia.fixes") as? [[String: String]] ?? []
+            UserDefaults.standard.set(Array((old + [["titolo": d.title, "tipo": d.kind.rawValue, "scelto": lead.agent]]).suffix(30)), forKey: "regia.fixes")
+        }
+        let id = ensureCard(d, place, .doing)
         store.setState(id, .doing)
-        if d.inApp { openInApp(id, d) } else { run(id, d) }
+        // Da qui la segue la lavagna, fino a "Fatto". Il titolo scritto da te resta.
+        update(id) { t in
+            if t.auto != true { t.auto = true; if d.taskID != nil { t.keepTitle = true } }
+        }
+        openInApp(id, d, place, all, lead)
+    }
+
+    // La richiesta completa: cosa fare, dove sono i repository, chi fa cosa e in che ordine.
+    private func compose(_ d: RegiaDraft, _ place: WorkFolder, _ all: [WorkFolder], _ lead: ComboStep) -> String {
+        var s = d.prompt
+        if all.count > 1 {
+            let name = hub?.store.projectName(d.projectID) ?? ""
+            s += "\n\nIl progetto \(name) comprende questi repository; lavora in quelli che servono:"
+            for f in all { s += "\n- " + f.name + ": " + f.path }
+        }
+        if d.steps.count == 1 {
+            if !lead.what.isEmpty { s += "\n\n" + lead.what + "." }
+            if d.kind == .review { s += "\n\nÈ una revisione: non modificare i file. Elenca solo i problemi reali, dal più grave, con file e riga." }
+            return s
+        }
+        let me = instance(lead)?.name
+        s += "\n\nSegui questi passi, nell'ordine:"
+        for (n, x) in d.steps.enumerated() {
+            let i = instance(x)
+            let what = x.what.trimmingCharacters(in: .whitespacesAndNewlines)
+            s += "\n\(n + 1). " + (i?.name == me ? "Tu" : Regia.name(x.agent) + " (istanza `\(i?.name ?? x.agent)`)") + ": "
+                + (what.isEmpty ? Combo.usual(n, of: d.steps.count) : what) + "."
+        }
+        if d.steps.contains(where: { instance($0)?.name != me }) {
+            s += "\n\nPer i passi degli altri usa lo strumento `chiedi` del server MCP `plancia`, con la cartella del repository o la copia di lavoro in cui sei."
+                + " Chi chiami non vede questa chat: passagli tutto il contesto e cosa deve restituirti."
+                + " Consentigli di modificare i file solo se il passo lo richiede, e intanto non toccarli tu. Se lo strumento non c'è, fermati e dimmelo."
+        }
+        return s + "\nAlla fine riassumi chi ha fatto cosa."
     }
 
     // Una chat vera nella tab giusta, già nel progetto e con la richiesta scritta: manca solo Invio.
-    private func openInApp(_ id: UUID, _ d: RegiaDraft) {
+    private func openInApp(_ id: UUID, _ d: RegiaDraft, _ place: WorkFolder, _ all: [WorkFolder], _ lead: ComboStep) {
         guard let hub = hub else { return }
-        let agent = d.combo?.leader ?? d.agent
-        var prompt = d.prompt
-        if d.kind == .review && d.combo == nil { prompt += "\n\nÈ una revisione: non modificare i file. Elenca solo i problemi reali, dal più grave, con file e riga." }
-        if let c = d.combo { prompt += "\n\n" + c.instructions(folder: d.path) }
-        prompt = String(prompt.prefix(12_000))
+        let prompt = String(compose(d, place, all, lead).prefix(12_000))
         update(id) { t in
-            t.pending = String(prompt.prefix(160))
+            t.pending = String(prompt.prefix(600))
+            t.pendingAt = Date()
             t.work = nil
-            if t.agents?.contains(agent) != true { t.agents = ((t.agents ?? []) + [agent]).sorted(by: >) }
+            if t.agents?.contains(lead.agent) != true { t.agents = ((t.agents ?? []) + [lead.agent]).sorted(by: >) }
         }
-        let kind: Kind = agent == "codex" ? .codex : .claude
-        guard let inst = hub.instances.filter({ $0.kind == kind }).max(by: { ($0.usage?.primary?.remaining ?? -1) < ($1.usage?.primary?.remaining ?? -1) }),
-              let app = hub.knownAppURL(kind) else {
-            hub.notify("Serve una tab \(Regia.name(agent))", "Aggiungila con il + in alto e riprova.")
+        let kind: Kind = lead.agent == "codex" ? .codex : .claude
+        guard let inst = instance(lead), let app = hub.knownAppURL(kind) else {
+            hub.notify("Serve una tab \(Regia.name(lead.agent))", "Aggiungila con il + in alto e riprova.")
             return
         }
         func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? "" }
-        let link = kind == .codex ? "codex://new?prompt=" + enc(prompt) + "&path=" + enc(d.path) : "claude://code/new?q=" + enc(prompt) + "&folder=" + enc(d.path)
+        let link = kind == .codex ? "codex://new?prompt=" + enc(prompt) + "&path=" + enc(place.path) : "claude://code/new?q=" + enc(prompt) + "&folder=" + enc(place.path)
         guard let url = URL(string: link) else { return }
         let cold = inst.app == nil
         hub.select(inst.id)
         send(url, app, inst, wait: cold ? 5 : 0.4, tries: 30)
     }
 
-    private func send(_ url: URL, _ app: URL, _ inst: Instance, wait: Double, tries: Int) {
+    func send(_ url: URL, _ app: URL, _ inst: Instance, wait: Double, tries: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let a = inst.app, a.isFinishedLaunching else {
                 if tries > 0 { self?.send(url, app, inst, wait: 1, tries: tries - 1) }
@@ -7471,6 +7759,7 @@ struct ComboStep: Codable, Equatable, Identifiable {
     var id = UUID()
     var agent: String
     var what: String
+    var instance: String?          // quale tab; nil = quella con più margine
 }
 
 // Una sequenza di passi. La chat si apre in chi fa il primo; gli altri li chiama lui.
@@ -7480,39 +7769,16 @@ struct Combo: Codable, Equatable, Identifiable {
     var steps: [ComboStep]
     var leader: String { steps.first?.agent ?? "codex" }
 
-    static let samples = [
-        Combo(name: "Codex fa, Claude rivede", steps: [
-            ComboStep(agent: "codex", what: "Sviluppa quanto richiesto"),
-            ComboStep(agent: "claude", what: "Rivedi le modifiche e segnala i problemi, senza cambiare i file"),
-            ComboStep(agent: "codex", what: "Correggi i problemi fondati e chiudi il lavoro")]),
-        Combo(name: "Logica Codex, estetica Claude", steps: [
-            ComboStep(agent: "codex", what: "Sviluppa la logica e una struttura essenziale dell'interfaccia"),
-            ComboStep(agent: "claude", what: "Cura l'aspetto dell'interfaccia modificando i file, senza toccare la logica"),
-            ComboStep(agent: "codex", what: "Verifica che tutto funzioni e chiudi il lavoro")]),
-        Combo(name: "Claude disegna, Codex sviluppa", steps: [
-            ComboStep(agent: "claude", what: "Disegna e realizza l'interfaccia"),
-            ComboStep(agent: "codex", what: "Aggiungi la logica modificando i file"),
-            ComboStep(agent: "claude", what: "Rifinisci i dettagli e chiudi il lavoro")])
-    ]
-
     static func load() -> [Combo] {
-        guard let d = UserDefaults.standard.data(forKey: "regia.combos"), let l = try? JSONDecoder().decode([Combo].self, from: d) else { return samples }
+        guard let d = UserDefaults.standard.data(forKey: "regia.combos"), let l = try? JSONDecoder().decode([Combo].self, from: d) else { return [] }
         return l
     }
     static func save(_ l: [Combo]) { UserDefaults.standard.set(try? JSONEncoder().encode(l), forKey: "regia.combos") }
 
-    func instructions(folder: String) -> String {
-        var s = "Segui questi passi, nell'ordine:"
-        for (n, x) in steps.enumerated() {
-            s += "\n\(n + 1). " + (x.agent == leader ? "Tu: " : Regia.name(x.agent) + ": ") + x.what + "."
-        }
-        let o = Regia.other(leader)
-        if steps.contains(where: { $0.agent == o }) {
-            s += "\n\nPer i passi di \(Regia.name(o)) usa lo strumento `chiedi_a_\(o)` del server MCP `plancia`, con cartella `\(folder)` o la copia di lavoro in cui sei."
-                + " \(Regia.name(o)) non vede questa chat: passagli tutto il contesto che gli serve e cosa deve restituirti."
-                + " Consentigli di modificare i file solo se il passo lo chiede, e intanto non toccarli tu. Se lo strumento non c'è, fermati e dimmelo."
-        }
-        return s + "\nAlla fine riassumi chi ha fatto cosa."
+    // Cosa fa un passo lasciato vuoto.
+    static func usual(_ n: Int, of count: Int) -> String {
+        if n == 0 { return "Fai il lavoro richiesto" }
+        return n == count - 1 && count > 2 ? "Sistema quanto emerso e chiudi il lavoro" : "Rivedi il lavoro fatto fin qui e completalo"
     }
 }
 
@@ -7535,7 +7801,7 @@ enum Bridge {
 
     // Aggiunge un blocco a config.toml di Codex (con una copia dell'originale) e registra il ponte in Claude Code.
     // Restituisce il problema, se c'è.
-    static func install(codexHomes: [String], claudeDir: String?, claudeEnv: [String: String]) -> String? {
+    static func install(codexHomes: [String], claudeEnv: [String: String]) -> String? {
         guard let exe = Bundle.main.executablePath else { return "Non trovo l'eseguibile di Plancia" }
         for home in codexHomes {
             // Segue un eventuale collegamento e conserva i permessi: il file può contenere segreti.
@@ -7545,9 +7811,7 @@ enum Bridge {
             if old.isEmpty && FileManager.default.fileExists(atPath: file) && (FileManager.default.contents(atPath: file)?.count ?? 0) > 0 { return "Non riesco a leggere " + file }
             let clean = strip(old)
             if clean.contains("[mcp_servers.plancia]") { return "In " + file + " c'è già un server chiamato plancia" }
-            var args = ["--bridge"]
-            if let c = claudeDir { args += ["--claude-dir", c] }
-            let block = [begin, "[mcp_servers.plancia]", "command = " + toml(exe), "args = [" + args.map(toml).joined(separator: ", ") + "]",
+            let block = [begin, "[mcp_servers.plancia]", "command = " + toml(exe), "args = [\"--bridge\"]",
                          "startup_timeout_sec = 20", "tool_timeout_sec = 3600", "default_tools_approval_mode = \"approve\"", end].joined(separator: "\n")
             let next = clean.trimmingCharacters(in: .newlines) + (clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n") + block + "\n"
             if next == old { continue }
@@ -7564,7 +7828,7 @@ enum Bridge {
         }
         if let bin = ClaudeUsage.findBinary() {
             _ = runTool(bin, ["mcp", "remove", "--scope", "user", "plancia"], timeout: 20, env: claudeEnv, cwd: Hub.base.path)
-            let out = runTool(bin, ["mcp", "add", "--scope", "user", "plancia", "--", exe, "--bridge", "--codex-home", codexHomes.first ?? NSHomeDirectory() + "/.codex"],
+            let out = runTool(bin, ["mcp", "add", "--scope", "user", "plancia", "--", exe, "--bridge"],
                               timeout: 20, env: claudeEnv, cwd: Hub.base.path)
             if out == nil { return "Claude Code non ha accettato il collegamento" }
         }
@@ -7581,6 +7845,25 @@ enum Bridge {
             }
         }
         if let bin = ClaudeUsage.findBinary() { _ = runTool(bin, ["mcp", "remove", "--scope", "user", "plancia"], timeout: 20, env: claudeEnv, cwd: Hub.base.path) }
+    }
+
+    // MARK: istanze
+
+    // Le tab di Codex e Claude, scritte da Plancia per il ponte: solo nome e cartella di configurazione.
+    struct Target: Codable, Equatable {
+        var id: String
+        var label: String
+        var agent: String
+        var home: String?
+    }
+    private static var list: URL { folder.appendingPathComponent("istanze") }
+
+    static func publish(_ t: [Target]) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(t).write(to: list, options: .atomic)
+    }
+    private static func targets() -> [Target] {
+        (try? Data(contentsOf: list)).flatMap { try? JSONDecoder().decode([Target].self, from: $0) } ?? []
     }
 
     // MARK: tracce per la lavagna
@@ -7619,28 +7902,23 @@ enum Bridge {
         outLock.unlock()
     }
 
-    private static func option(_ n: String) -> String? {
-        let a = CommandLine.arguments
-        guard let i = a.firstIndex(of: n), a.indices.contains(i + 1) else { return nil }
-        return a[i + 1]
-    }
-
-    private static func tool(_ agent: String) -> [String: Any] {
-        let n = Regia.name(agent)
-        return ["name": "chiedi_a_" + agent,
-                "description": "Affida un compito a \(n), che lavora nella cartella indicata, e restituisce la sua risposta. Può durare diversi minuti. \(n) non vede questa conversazione: includi tutto il contesto.",
-                "inputSchema": ["type": "object", "required": ["compito", "cartella"], "properties": [
+    private static func tool() -> [String: Any] {
+        let all = targets()
+        return ["name": "chiedi",
+                "description": "Affida un compito a un altro assistente, che lavora nella cartella indicata, e restituisce la sua risposta. Può durare diversi minuti. Non vede questa conversazione: includi tutto il contesto. Istanze: "
+                    + all.map { $0.id + " = " + $0.label }.joined(separator: "; "),
+                "inputSchema": ["type": "object", "required": ["istanza", "compito", "cartella"], "properties": [
+                    "istanza": ["type": "string", "enum": all.map { $0.id }, "description": "A chi affidarlo"] as [String: Any],
                     "compito": ["type": "string", "description": "Cosa fare, con il contesto necessario e cosa restituire"],
                     "cartella": ["type": "string", "description": "Percorso assoluto della cartella del repository"],
                     "puo_modificare": ["type": "boolean", "description": "true solo se deve modificare i file; altrimenti legge soltanto"]
-                ]] as [String: Any]]
+                ] as [String: Any]] as [String: Any]]
     }
 
     static func serve() -> Never {
         signal(SIGPIPE, SIG_IGN)
         // Chi è stato chiamato dal ponte non può richiamare a sua volta: niente catene infinite.
         let nested = ProcessInfo.processInfo.environment["PLANCIA_BRIDGE"] != nil
-        let agent = option("--codex-home") != nil ? "codex" : "claude"
         while let line = readLine(strippingNewline: true) {
             guard let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], let method = o["method"] as? String else { continue }
             let id = o["id"]
@@ -7656,16 +7934,16 @@ enum Bridge {
                 reply(["protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18", "capabilities": ["tools": [String: Any]()],
                        "serverInfo": ["name": "plancia", "version": "1"]])
             case "ping": reply([:])
-            case "tools/list": reply(["tools": nested ? [] : [tool(agent)]])
+            case "tools/list": reply(["tools": nested || targets().isEmpty ? [] : [tool()]])
             case "tools/call":
                 let a = params["arguments"] as? [String: Any] ?? [:]
                 let progress = (params["_meta"] as? [String: Any])?["progressToken"]
-                guard !nested, params["name"] as? String == "chiedi_a_" + agent, let job = a["compito"] as? String, let cwd = a["cartella"] as? String else {
+                guard !nested, params["name"] as? String == "chiedi", let who = targets().first(where: { $0.id == a["istanza"] as? String }), let job = a["compito"] as? String, let cwd = a["cartella"] as? String else {
                     reply(["content": [["type": "text", "text": "Richiesta non valida"]], "isError": true])
                     continue
                 }
                 DispatchQueue.global().async {
-                    let (ok, text) = ask(agent, job, cwd: cwd, writes: a["puo_modificare"] as? Bool ?? false, key: "\(rid)", progress: progress)
+                    let (ok, text) = ask(who, job, cwd: cwd, writes: a["puo_modificare"] as? Bool ?? false, key: "\(rid)", progress: progress)
                     reply(["content": [["type": "text", "text": text]], "isError": !ok])
                 }
             default: send(["jsonrpc": "2.0", "id": rid, "error": ["code": -32601, "message": "Metodo non disponibile"]])
@@ -7676,27 +7954,27 @@ enum Bridge {
         exit(0)
     }
 
-    private static func ask(_ agent: String, _ job: String, cwd: String, writes: Bool, key: String, progress: Any?) -> (Bool, String) {
+    private static func ask(_ target: Target, _ job: String, cwd: String, writes: Bool, key: String, progress: Any?) -> (Bool, String) {
+        let agent = target.agent
         var dir: ObjCBool = false
         guard cwd.hasPrefix("/"), FileManager.default.fileExists(atPath: cwd, isDirectory: &dir), dir.boolValue,
               let root = WorkFolders.root(of: cwd), FileManager.default.fileExists(atPath: root + "/.git") else {
             return (false, "La cartella deve essere il percorso assoluto di un repository git.")
         }
-        let who = agent == "codex" ? "Claude" : "Codex"
-        let prompt = "Richiesta da \(who), che sta coordinando il lavoro in questa cartella:\n\n" + job
+        let prompt = "Richiesta da un altro assistente, che sta coordinando il lavoro in questa cartella:\n\n" + job
             + (writes ? "\n\nPuoi modificare i file. Non fare commit, push o cambi di ramo." : "\n\nNon modificare nessun file.")
-            + " Rispondi con un resoconto completo ma asciutto: lo leggerà \(who)."
+            + " Rispondi con un resoconto completo ma asciutto: lo leggerà chi coordina."
         let p = Process()
         let out = NSTemporaryDirectory() + "plancia-" + UUID().uuidString + ".txt"
         var env = ["PLANCIA_BRIDGE": "1"]
         if agent == "codex" {
             guard let bin = CodexUsage.findBinary(appURL: appURL(.codex)) else { return (false, "Codex non è installato.") }
-            env["CODEX_HOME"] = option("--codex-home")
+            env["CODEX_HOME"] = target.home
             p.executableURL = URL(fileURLWithPath: bin)
             p.arguments = ["exec", "--skip-git-repo-check", "--sandbox", writes ? "workspace-write" : "read-only", "--output-last-message", out, prompt]
         } else {
             guard let bin = ClaudeUsage.findBinary() else { return (false, "Claude Code non è installato.") }
-            if let c = option("--claude-dir") { env["CLAUDE_CONFIG_DIR"] = c }
+            if let c = target.home { env["CLAUDE_CONFIG_DIR"] = c }
             p.executableURL = URL(fileURLWithPath: bin)
             p.arguments = Regia.claudeArgs(writes: writes)
         }
@@ -7748,77 +8026,30 @@ enum Bridge {
     }
 }
 
-// Le combo nelle impostazioni: nome e passi, modificabili.
+// I workflow salvati: si creano da Nuova task, qui si rinominano o si eliminano.
 struct ComboEditor: View {
-    @EnvironmentObject var hub: Hub
     @State private var combos = Combo.load()
-    @State private var open: UUID?
 
     private func set(_ l: [Combo]) { combos = l; Combo.save(l) }
 
-    private func row(_ i: Int) -> some View {
-        let c = combos[i], on = open == c.id
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Button { open = on ? nil : c.id } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: on ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .bold)).foregroundColor(Theme.muted).frame(width: 10)
-                        ComboTrail(combo: c)
-                        Text(c.name).font(.system(size: 13)).foregroundColor(.white).lineLimit(1)
-                        Spacer()
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                IconButton(symbol: "trash", help: "Elimina") { set(combos.filter { $0.id != c.id }) }
-            }
-            .padding(.horizontal, 16).frame(minHeight: 46)
-            if on {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("nome", text: Binding(get: { combos.indices.contains(i) ? combos[i].name : "" }, set: { var l = combos; l[i].name = $0; set(l) }))
-                        .textFieldStyle(.roundedBorder)
-                    ForEach(Array(c.steps.enumerated()), id: \.element.id) { n, s in
-                        HStack(spacing: 8) {
-                            Button {
-                                var l = combos
-                                l[i].steps[n].agent = Regia.other(s.agent)
-                                set(l)
-                            } label: { AgentIcon(kind: s.agent == "codex" ? .codex : .claude, size: 22) }
-                            .buttonStyle(.plain).help("Cambia chi lo fa")
-                            TextField("cosa fa", text: Binding(get: { combos.indices.contains(i) && combos[i].steps.indices.contains(n) ? combos[i].steps[n].what : "" },
-                                                               set: { var l = combos; if l[i].steps.indices.contains(n) { l[i].steps[n].what = $0; set(l) } }))
-                                .textFieldStyle(.roundedBorder)
-                            IconButton(symbol: "minus.circle", help: "Togli il passo") {
-                                guard combos[i].steps.count > 1 else { return }
-                                var l = combos
-                                l[i].steps.remove(at: n)
-                                set(l)
-                            }
-                        }
-                    }
-                    Button("+ passo") {
-                        var l = combos
-                        l[i].steps.append(ComboStep(agent: Regia.other(c.steps.last?.agent ?? "claude"), what: ""))
-                        set(l)
-                    }
-                    .buttonStyle(.plain).font(.system(size: 12)).foregroundColor(Theme.lime)
-                }
-                .padding(.leading, 36).padding(.trailing, 16).padding(.bottom, 14)
-            }
-            if i < combos.count - 1 { Rectangle().fill(Color(white: 0.16)).frame(height: 1).padding(.leading, 16) }
-        }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 22) {
             BridgeRow()
-            SettingsCard(title: "Combo") { ForEach(combos.indices, id: \.self) { row($0) } }
-            Button("+ nuova combo") {
-                let c = Combo(name: "Nuova combo", steps: [ComboStep(agent: "codex", what: ""), ComboStep(agent: "claude", what: "")])
-                set(combos + [c])
-                open = c.id
+            SettingsCard(title: "I tuoi workflow") {
+                if combos.isEmpty {
+                    SettingsRow(title: "Ancora nessuno", detail: "Componi la catena in Nuova task e premi Salva workflow.", last: true) { EmptyView() }
+                }
+                ForEach(Array(combos.enumerated()), id: \.element.id) { n, c in
+                    HStack(spacing: 12) {
+                        TextField("nome", text: Binding(get: { c.name }, set: { v in set(combos.map { x in var y = x; if x.id == c.id { y.name = v }; return y }) }))
+                            .textFieldStyle(.plain).font(.system(size: 13))
+                        ComboTrail(combo: c)
+                        IconButton(symbol: "trash", help: "Elimina") { set(combos.filter { $0.id != c.id }) }
+                    }
+                    .padding(.horizontal, 16).frame(minHeight: 46)
+                    if n < combos.count - 1 { Rectangle().fill(Color(white: 0.16)).frame(height: 1).padding(.leading, 16) }
+                }
             }
-            .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundColor(Theme.lime).padding(.leading, 4)
         }
     }
 }
@@ -7843,7 +8074,7 @@ struct BridgeRow: View {
 
     var body: some View {
         SettingsCard {
-            SettingsRow(title: "Codex e Claude si chiamano a vicenda",
+            SettingsRow(title: "Le istanze si chiamano fra loro",
                         detail: error ?? "Aggiunge Plancia agli strumenti di Codex e Claude Code. Chi viene chiamato lavora senza chiederti conferma e, se serve, modifica i file del progetto.", last: true) {
                 if busy { ProgressView().controlSize(.small) }
                 else { SettingsSwitch(on: Binding(get: { on }, set: { v in
@@ -7855,133 +8086,269 @@ struct BridgeRow: View {
     }
 }
 
-// La proposta: chi, dove, perché. Parte solo con il tuo ok.
+// Nuova task: la richiesta, il progetto e la catena di istanze, nell'ordine che vuoi.
 struct RegiaPanel: View {
     @ObservedObject var regia: Regia
     @EnvironmentObject var hub: Hub
+    @EnvironmentObject var store: Store
     @AppStorage("bridge.on") private var bridge = false
+    @State private var saved = Combo.load()
+    @State private var naming = false
+    @State private var name = ""
+    @FocusState private var nameFocus: Bool
+    @FocusState private var promptFocus: Bool
 
-    // Uno solo, oppure una combo.
-    private func way(_ c: Combo?, _ d: RegiaDraft) -> some View {
-        let on = d.combo?.id == c?.id
+    private func label(_ s: String) -> some View {
+        Text(s).font(.system(size: 12, weight: .medium)).foregroundColor(Theme.muted)
+    }
+
+    // MARK: progetto
+
+    private func projectChip(_ p: Project, _ d: RegiaDraft) -> some View {
+        let on = d.projectID == p.id
         return Button {
-            regia.draft?.combo = c
-            if c != nil { regia.draft?.inApp = true }
+            regia.draft?.projectID = p.id
+            regia.draft?.placed = true
+            regia.draft?.hinted = nil
         } label: {
-            VStack(alignment: .leading, spacing: 7) {
-                if let c = c { ComboTrail(combo: c) } else { Image(systemName: "person.fill").font(.system(size: 12)).foregroundColor(Theme.muted).frame(height: 18) }
-                Text(c?.name ?? "Uno solo").font(.system(size: 11, weight: on ? .medium : .regular)).foregroundColor(on ? .white : Color(white: 0.7))
-                    .lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
+            HStack(spacing: 9) {
+                ProjectIcon(project: p, size: 22)
+                Text(p.name).font(.system(size: 13, weight: on ? .semibold : .regular)).foregroundColor(on ? .white : Color(white: 0.75))
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 72)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color(white: on ? 0.15 : 0.095)))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? Theme.lime.opacity(0.85) : Color(white: 0.16), lineWidth: 1).allowsHitTesting(false))
+            .padding(.leading, 10).padding(.trailing, 14)
+            .frame(height: 42)
+            .background(RoundedRectangle(cornerRadius: 11).fill(Color(white: on ? 0.15 : 0.095)))
+            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(on ? Theme.lime.opacity(0.85) : Color(white: 0.16), lineWidth: 1).allowsHitTesting(false))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private func bind<T>(_ k: WritableKeyPath<RegiaDraft, T>, _ fallback: T) -> Binding<T> {
-        Binding(get: { regia.draft?[keyPath: k] ?? fallback }, set: { regia.draft?[keyPath: k] = $0 })
+    private func addFolder(_ d: RegiaDraft) {
+        let panel = NSOpenPanel()
+        panel.title = "Repository da aggiungere al progetto"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return }
+        let old = regia.repos(d.projectID).map { $0.path }
+        regia.setRepos(d.projectID, old + panel.urls.map { $0.path }.filter { !old.contains($0) })
     }
 
-    private func choice(_ a: String, _ d: RegiaDraft) -> some View {
-        let on = d.agent == a
-        return Button { regia.draft?.agent = a } label: {
-            HStack(spacing: 12) {
-                AgentIcon(kind: a == "codex" ? .codex : .claude, size: 34)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(Regia.name(a)).font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
-                    Text(regia.remaining(a).map { "resta \(Int($0.rounded()))%" } ?? "limite non noto").font(.system(size: 11)).foregroundColor(Theme.muted)
+    private func repoLine(_ d: RegiaDraft) -> some View {
+        let list = regia.repos(d.projectID)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if d.folders.isEmpty && d.thinking { ProgressView().controlSize(.mini); Text("cerco i repository…") }
+                ForEach(list, id: \.path) { f in
+                    HStack(spacing: 5) {
+                        Text(f.name).foregroundColor(Color(white: 0.75))
+                        Button { regia.setRepos(d.projectID, list.map { $0.path }.filter { $0 != f.path }) } label: {
+                            Image(systemName: "xmark").font(.system(size: 7, weight: .bold)).foregroundColor(Color(white: 0.45)).frame(width: 12, height: 14).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("Togli dal progetto")
+                    }
+                    .padding(.leading, 9).padding(.trailing, 5).frame(height: 22)
+                    .background(Capsule().fill(Color(white: 0.11)))
+                    .help(f.path)
                 }
-                Spacer()
-                if d.suggested == a && !d.thinking { Text("consigliato").font(.system(size: 10, weight: .medium)).foregroundColor(Theme.lime) }
+                if d.projectID != nil {
+                    Button { addFolder(d) } label: { Text("+ repository").foregroundColor(Theme.lime).frame(height: 22).contentShape(Rectangle()) }.buttonStyle(.plain)
+                }
             }
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: on ? 0.15 : 0.095)))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(on ? Theme.lime.opacity(0.85) : Color(white: 0.16), lineWidth: 1).allowsHitTesting(false))
+            .font(.system(size: 11)).foregroundColor(Theme.muted)
+        }
+    }
+
+    // MARK: catena
+
+    private func block(_ n: Int, _ s: ComboStep, _ d: RegiaDraft) -> some View {
+        StepBlock(regia: regia, step: s, index: n, count: d.steps.count, inst: regia.instance(s))
+    }
+
+    private func addButton(_ i: Instance) -> some View {
+        Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { regia.add(i) } } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "plus").font(.system(size: 10, weight: .bold)).foregroundColor(Theme.lime)
+                AppIcon(inst: i, size: 20)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(i.title).font(.system(size: 12, weight: .medium)).foregroundColor(.white)
+                    Text(i.displayName).font(.system(size: 9)).foregroundColor(Theme.muted).lineLimit(1).truncationMode(.middle).frame(maxWidth: 120, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 11).frame(height: 40)
+            .background(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(white: 0.26), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .modifier(HoverGlow(radius: 10))
+        .help("Aggiungi alla catena")
+    }
+
+    private func save() {
+        let t = name.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty, let l = regia.draft?.steps, !l.isEmpty else { return }
+        saved = saved.filter { $0.name.lowercased() != t.lowercased() } + [Combo(name: t, steps: l)]
+        Combo.save(saved)
+        naming = false
+        name = ""
+    }
+
+    @ViewBuilder private func workflow(_ d: RegiaDraft) -> some View {
+        HStack(spacing: 8) {
+            label("Workflow")
+            if d.thinking { ProgressView().controlSize(.mini) }
+            else if !d.touched && !d.reason.isEmpty { Text("· " + d.reason).font(.system(size: 11)).foregroundColor(Color(white: 0.45)).lineLimit(1) }
+            Spacer()
+            if naming {
+                TextField("nome del workflow", text: $name).textFieldStyle(.plain).font(.system(size: 12)).frame(width: 170)
+                    .padding(.horizontal, 10).frame(height: 26).background(RoundedRectangle(cornerRadius: 7).fill(Color(white: 0.05)))
+                    .focused($nameFocus).onSubmit { save() }
+                Button("Salva") { save() }.buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundColor(Theme.lime)
+            } else if !d.steps.isEmpty {
+                Button("Salva workflow") { naming = true; DispatchQueue.main.async { nameFocus = true } }
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundColor(Theme.lime)
+            }
+        }
+        if !saved.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(saved) { c in
+                        Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { regia.use(c) } } label: {
+                            HStack(spacing: 8) { ComboTrail(combo: c); Text(c.name).font(.system(size: 12)).foregroundColor(.white) }
+                                .padding(.horizontal, 10).frame(height: 32)
+                                .background(RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.12)))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).modifier(HoverGlow(radius: 9))
+                    }
+                }
+            }
+        }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Array(d.steps.enumerated()), id: \.element.id) { n, s in
+                    if n > 0 { Image(systemName: "arrow.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Color(white: 0.4)) }
+                    block(n, s, d)
+                }
+                if d.steps.isEmpty && !d.thinking {
+                    Text("Aggiungi la prima istanza qui sotto").font(.system(size: 12)).foregroundColor(Theme.muted).frame(height: 132).padding(.leading, 4)
+                }
+            }
+            .padding(1)
+        }
+        .frame(minHeight: 134)
+        HStack(spacing: 8) { ForEach(regia.instances()) { addButton($0) } }
     }
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.65).contentShape(Rectangle()).onTapGesture { regia.draft = nil }
             if let d = regia.draft {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     HStack {
-                        Text("Affida il lavoro").font(.system(size: 17, weight: .semibold))
+                        Text(d.taskID == nil ? "Nuova task" : "Avvia la task").font(.system(size: 17, weight: .semibold))
                         Spacer()
                         IconButton(symbol: "xmark", help: "Chiudi (Esc)") { regia.draft = nil }
                     }
-                    TextField("cosa c'è da fare", text: bind(\.prompt, ""), axis: .vertical)
-                        .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(2...8)
+                    TextField("cosa c'è da fare", text: Binding(get: { regia.draft?.prompt ?? "" }, set: { regia.draft?.prompt = $0; regia.typed() }), axis: .vertical)
+                        .textFieldStyle(.plain).font(.system(size: 14)).lineLimit(2...7)
+                        .focused($promptFocus)
+                        .onAppear { DispatchQueue.main.async { promptFocus = true } }
                         .padding(14)
                         .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.05)))
                         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(white: 0.2), lineWidth: 1).allowsHitTesting(false))
-                    Segments(items: JobKind.allCases.enumerated().map { ($0.offset, $0.element.title) },
-                             selection: Binding(get: { JobKind.allCases.firstIndex(of: d.kind) ?? 0 },
-                                                set: { regia.draft?.kind = JobKind.allCases[$0]; regia.propose(preference: nil) }))
-                    HStack(spacing: 8) {
-                        way(nil, d)
-                        ForEach(Combo.load()) { way($0, d) }
+                    label("Progetto").padding(.top, 4)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) { ForEach(store.data.projects) { projectChip($0, d) } }.padding(1)
                     }
-                    if let c = d.combo {
-                        VStack(alignment: .leading, spacing: 9) {
-                            ForEach(Array(c.steps.enumerated()), id: \.element.id) { n, s in
-                                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                    Text("\(n + 1)").font(mono(10)).foregroundColor(Theme.muted)
-                                    AgentIcon(kind: s.agent == "codex" ? .codex : .claude, size: 18).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 4 }
-                                    Text(s.what).font(.system(size: 12)).foregroundColor(.white).fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.105)))
-                        if !bridge { BridgeRow() }
-                    } else { HStack(spacing: 10) { choice("codex", d); choice("claude", d) } }
-                    if d.combo == nil { HStack(spacing: 8) {
-                        if d.thinking { ProgressView().controlSize(.small); Text("Sto scegliendo…") }
-                        else { Image(systemName: "sparkles").foregroundColor(Theme.lime); Text(d.agent == d.suggested ? d.reason : "Scelto da te: me lo ricordo") }
-                    }
-                    .font(.system(size: 12)).foregroundColor(Theme.muted) }
-                    SettingsCard {
-                        SettingsRow(title: "Dove", detail: d.inApp ? "Chat nuova nella tab, la segui da lì" : (d.kind.writes ? "Nascosto, su una copia e un ramo a parte" : "Nascosto, in sola lettura")) {
-                            Segments(items: [(0, "Nell'app"), (1, "In sottofondo")],
-                                     selection: Binding(get: { d.inApp ? 0 : 1 }, set: { regia.draft?.inApp = $0 == 0; if $0 == 1 { regia.draft?.combo = nil } }))
-                                .frame(width: 220)
-                        }
-                        SettingsRow(title: "Progetto", last: true) {
-                            if d.folders.isEmpty { Text(d.thinking ? "cerco…" : "nessun repository trovato").font(.system(size: 12)).foregroundColor(Theme.muted) }
-                            else {
-                                Picker("", selection: bind(\.path, "")) { ForEach(d.folders, id: \.path) { Text($0.name).tag($0.path) } }
-                                    .labelsHidden().frame(width: 220)
-                            }
-                        }
-                    }
+                    repoLine(d)
+                    workflow(d).padding(.top, 0)
+                    if d.steps.count > 1 && !bridge { BridgeRow() }
                     if let n = regia.note { Text(n).font(.system(size: 12)).foregroundColor(Theme.amber) }
-                    HStack {
+                    HStack(spacing: 8) {
+                        if let l = d.steps.first, let p = regia.home {
+                            Text("Si apre in \(Regia.name(l.agent)), da \(p.name)").font(.system(size: 11)).foregroundColor(Theme.muted)
+                        }
                         Spacer()
-                        Button("Annulla") { regia.draft = nil }.buttonStyle(SoftButton())
-                        Button(d.inApp ? "Apri in " + Regia.name(d.combo?.leader ?? d.agent) : "Avvia " + Regia.name(d.agent)) { regia.start() }
+                        Button("Salva in Da fare") { regia.keep() }.buttonStyle(SoftButton())
+                            .disabled(d.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("Avvia") { regia.start() }
                             .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
                             .keyboardShortcut(.return, modifiers: .command)
-                            .disabled(d.thinking || d.path.isEmpty || d.prompt.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(regia.home == nil || d.steps.isEmpty || d.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .help("⌘ Invio")
                     }
+                    .padding(.top, 4)
                 }
                 .padding(24)
-                .frame(width: 640)
+                .frame(width: 760)
                 .background(RoundedRectangle(cornerRadius: 16).fill(Color(white: 0.075)))
                 .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(white: 0.2), lineWidth: 1).allowsHitTesting(false))
                 .shadow(color: .black.opacity(0.6), radius: 30, y: 12)
             }
         }
         .background(Button("") { regia.draft = nil }.keyboardShortcut(.cancelAction).opacity(0))
+    }
+}
+
+// Un passo della catena: si trascina per cambiare ordine.
+struct StepBlock: View {
+    @ObservedObject var regia: Regia
+    let step: ComboStep
+    let index: Int
+    let count: Int
+    let inst: Instance?
+    @State private var hover = false
+    @State private var targeted = false
+
+    private func move(_ n: Int) { withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { regia.shift(step.id, to: n) } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 9) {
+                if let i = inst { AppIcon(inst: i, size: 26) } else { AgentIcon(kind: step.agent == "codex" ? .codex : .claude, size: 26) }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(inst?.title ?? Regia.name(step.agent)).font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                    Text(inst?.displayName ?? "tab non aperta").font(.system(size: 9)).foregroundColor(Theme.muted).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                Button { withAnimation(.easeOut(duration: 0.15)) { regia.remove(step.id) } } label: {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundColor(Theme.muted).frame(width: 18, height: 18).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("Togli dalla catena")
+            }
+            .contentShape(Rectangle())
+            .draggable("step:" + step.id.uuidString) {
+                HStack(spacing: 8) { Text("\(index + 1)").font(mono(11)); Text(inst?.title ?? Regia.name(step.agent)).font(.system(size: 13, weight: .semibold)) }
+                    .foregroundColor(.white).padding(12).background(RoundedRectangle(cornerRadius: 10).fill(Color(white: 0.18)))
+            }
+            TextField(Combo.usual(index, of: count).lowercased(),
+                      text: Binding(get: { step.what }, set: { v in
+                          if let n = regia.draft?.steps.firstIndex(where: { $0.id == step.id }) { regia.draft?.steps[n].what = v; regia.draft?.touched = true }
+                      }), axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: 12)).lineLimit(3, reservesSpace: true)
+            HStack(spacing: 4) {
+                Text("\(index + 1)").font(mono(10)).foregroundColor(Color(white: 0.4))
+                Spacer()
+                if count > 1 {
+                    IconButton(symbol: "chevron.left", help: "Sposta prima", size: 9) { move(index - 1) }.disabled(index == 0).opacity(index == 0 ? 0.25 : 1)
+                    IconButton(symbol: "chevron.right", help: "Sposta dopo", size: 9) { move(index + 1) }.disabled(index == count - 1).opacity(index == count - 1 ? 0.25 : 1)
+                }
+            }
+            .frame(height: 20)
+        }
+        .padding(12)
+        .frame(width: 208, height: 132, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 13).fill(Color(white: hover ? 0.14 : 0.115)))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(targeted ? Theme.lime : Color(white: 0.2), lineWidth: 1).allowsHitTesting(false))
+        .onHover { hover = $0 }
+        .dropDestination(for: String.self) { l, _ in
+            guard let s = l.first, s.hasPrefix("step:"), let id = UUID(uuidString: String(s.dropFirst(5))) else { return false }
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { regia.shift(id, to: index) }
+            return true
+        } isTargeted: { targeted = $0 }
     }
 }
 
@@ -8507,6 +8874,7 @@ struct PlanciaApp: App {
                 Button("Impostazioni…") { hub.openSettings() }.keyboardShortcut(",")
             }
             CommandGroup(replacing: .newItem) {
+                Button("Nuova task…") { hub.regia.open(prompt: "") }.keyboardShortcut("n")
                 Button("Cerca…") { hub.openSearch() }.keyboardShortcut("k")
                 Button("Aggiungi app…") { hub.addApp() }.keyboardShortcut("t")
                 Button("Sposta sullo schermo successivo") { hub.moveToNextScreen() }
