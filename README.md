@@ -31,10 +31,20 @@ Plancia docks the **real** app windows, not web versions. The interface is in It
 
 GitHub is optional. Paste a personal access token in the GitHub column; it is stored in the macOS Keychain.
 
+### Claude API key (optional)
+
+Bring your own key. It isn't in this repository and never needs to be in a file.
+
+1. Create a key in the [Claude Console](https://platform.claude.com/settings/keys). API credit is separate from a Claude subscription.
+2. In Plancia, open **Impostazioni** with the gear icon or ⌘, and paste the key.
+3. Plancia checks it with Anthropic, then stores it in the macOS Keychain. Choose a model and press **Invia una prova** to send a short test message, which uses a small amount of credit.
+
+For now the key is used only for that check and test. **Rimuovi la chiave** deletes it from the Keychain; to revoke it, delete it in the Console too.
+
 ## Good to know
 
 - **Private macOS functions.** Listing desktops and moving apps between them uses undocumented SkyLight functions and a synthetic trackpad gesture. A macOS update can break this part.
-- **Your data stays on your Mac.** Tasks and profiles live in `~/Library/Application Support/Hub`. Plancia talks to GitHub directly, and to Codex and Claude Code through their own command-line tools.
+- **Your data stays on your Mac.** Tasks and profiles live in `~/Library/Application Support/Hub`. Plancia talks to GitHub and, if you add a key, to the Claude API directly, and to Codex and Claude Code through their own command-line tools.
 - **Closing a tab closes the app** docked in it.
 - Plancia is an independent project, not affiliated with OpenAI, Anthropic or GitHub.
 

@@ -1064,6 +1064,7 @@ final class Hub: ObservableObject {
     private var lastFollow = Date.distantPast
     var toldEverywhere = false
     @Published var showSearch = false
+    @Published var showSettings = false
     @Published var panel: String?                        // pannello aperto in basso: "server" o "ram"
     private var lastForward = Date.distantPast
 
@@ -1099,6 +1100,7 @@ final class Hub: ObservableObject {
 
     let store: Store
     let gh = GitHub()
+    let api = ClaudeAPI()
     let topHeight: CGFloat = 72
     let bottomHeight: CGFloat = 34
     let inset: CGFloat = 6
@@ -1791,6 +1793,7 @@ final class Hub: ObservableObject {
         let watch = Stopwatch("select"); defer { _ = watch }
         let t0 = CFAbsoluteTimeGetCurrent()
         let changed = activeID != id
+        if id != nil && showSettings { showSettings = false }
         if id == nil {
             // Prima la finestra davanti, poi il resto: la risposta al clic è immediata.
             if changed { activeID = id }
@@ -2196,6 +2199,12 @@ final class Hub: ObservableObject {
     func snoozeAdvice() {
         adviceSnoozeUntil = Date().addingTimeInterval(600)
         advice = nil
+    }
+
+    func openSettings() {
+        if activeID != nil { select(nil) }
+        showSearch = false
+        showSettings = true
     }
 
     func openSearch() {
@@ -3474,6 +3483,7 @@ struct ProjectRow: View {
 
 struct ProjectsColumn: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject var hub: Hub
     @State private var newName = ""
 
     var body: some View {
@@ -3482,16 +3492,19 @@ struct ProjectsColumn: View {
             ProjectRow(project: nil)
             ForEach(store.data.projects) { p in ProjectRow(project: p) }
             Spacer()
-            TextField("+ nuovo progetto", text: $newName)
-                .textFieldStyle(.plain)
-                .font(mono(11))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Theme.panel))
-                .onSubmit {
-                    store.addProject(newName)
-                    newName = ""
-                }
+            HStack(spacing: 6) {
+                TextField("+ nuovo progetto", text: $newName)
+                    .textFieldStyle(.plain)
+                    .font(mono(11))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Theme.panel))
+                    .onSubmit {
+                        store.addProject(newName)
+                        newName = ""
+                    }
+                IconButton(symbol: "gearshape", help: "Impostazioni (⌘,)", size: 13) { hub.openSettings() }
+            }
         }
         .padding(14)
         .frame(maxHeight: .infinity, alignment: .topLeading)
@@ -3531,9 +3544,9 @@ struct BoardColumn: View {
                     .buttonStyle(SoftButton())
                     .help("Mette insieme le card che riguardano la stessa issue (\(clusters) grupp\(clusters == 1 ? "o" : "i"))")
                 }
-                ExportMenu()
                 Segments(items: [(0, "Kanban"), (1, "Lista")], selection: $mode)
                     .frame(width: 160)
+                ExportMenu()
                 IconButton(symbol: "sidebar.right", help: ghHidden ? "Mostra GitHub" : "Nascondi GitHub", size: 14) {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { ghHidden.toggle() }
                 }
@@ -4170,16 +4183,17 @@ enum WorkFolders {
 // MARK: - GitHub: issue e PR nella to-do
 
 enum Keychain {
-    private static let service = "com.giornozero.hub.github"
+    static let github = "com.giornozero.hub.github"
+    static let claude = "com.giornozero.hub.claude-api"
 
-    private static func base() -> [String: Any] {
+    private static func base(_ service: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
          kSecAttrAccount as String: "token"]
     }
 
-    static func read() -> String? {
-        var q = base()
+    static func read(_ service: String = github) -> String? {
+        var q = base(service)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
@@ -4187,15 +4201,16 @@ enum Keychain {
         return String(data: d, encoding: .utf8)
     }
 
-    static func write(_ value: String) {
-        delete()
-        var q = base()
+    @discardableResult
+    static func write(_ value: String, _ service: String = github) -> Bool {
+        delete(service)
+        var q = base(service)
         q[kSecValueData as String] = Data(value.utf8)
-        SecItemAdd(q as CFDictionary, nil)
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 
-    static func delete() {
-        SecItemDelete(base() as CFDictionary)
+    static func delete(_ service: String = github) {
+        SecItemDelete(base(service) as CFDictionary)
     }
 }
 
@@ -5043,7 +5058,14 @@ enum MDBlock {
 struct MarkdownView: View {
     let blocks: [MDBlock]
 
-    init(_ source: String) { blocks = MDBlock.parse(source) }
+    private static let maxBlocks = 400
+
+    init(_ source: String) {
+        let part = source.prefix(60_000)
+        let all = MDBlock.parse(String(part))
+        let cut = all.count > MarkdownView.maxBlocks || part.endIndex < source.endIndex
+        blocks = Array(all.prefix(MarkdownView.maxBlocks)) + (cut ? [.paragraph("… il resto è su GitHub")] : [])
+    }
 
     private func inline(_ s: String) -> Text {
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -5063,6 +5085,11 @@ struct MarkdownView: View {
                 inline(s).font(.system(size: 13)).lineSpacing(3)
             }
             .padding(.leading, CGFloat(indent) * 16)
+        case .code(let s) where s.utf8.count > 3000:
+            CodeText(text: s)
+                .frame(maxWidth: .infinity)
+                .frame(height: CodeText.height(s))
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.09)))
         case .code(let s):
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(s).font(mono(11)).padding(12)
@@ -5102,25 +5129,111 @@ struct MarkdownView: View {
     }
 }
 
+// Testo monospazio di qualsiasi lunghezza: lo disegna NSTextView, che impagina solo ciò che si vede.
+// Le liste SwiftUI annidate, con migliaia di righe, bloccavano l'app fino a chiuderla.
+struct CodeText: NSViewRepresentable {
+    let text: String
+    var diff = false
+
+    static let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    static let lineHeight: CGFloat = 16
+    static let maxLines = 6000
+    static let maxLine = 1500
+    static let maxHeight: CGFloat = 560
+
+    // Righe contate senza creare copie del testo.
+    static func height(_ s: String) -> CGFloat {
+        var n = 1
+        for c in s.utf8 where c == 10 {
+            n += 1
+            if CGFloat(n) * lineHeight > maxHeight { break }
+        }
+        return min(CGFloat(n) * lineHeight + 26, maxHeight)
+    }
+
+    final class Scroll: NSScrollView {
+        // Quando qui non c'è più da scorrere in verticale, scorre la pagina.
+        override func scrollWheel(with e: NSEvent) {
+            if abs(e.scrollingDeltaY) > abs(e.scrollingDeltaX), let doc = documentView {
+                let y = contentView.bounds.minY
+                let last = doc.frame.height - contentView.bounds.height
+                if last <= 1 || (e.scrollingDeltaY > 0 && y <= 0) || (e.scrollingDeltaY < 0 && y >= last - 1) {
+                    nextResponder?.scrollWheel(with: e)
+                    return
+                }
+            }
+            super.scrollWheel(with: e)
+        }
+    }
+
+    final class Coordinator { var shown: String? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> Scroll {
+        let scroll = Scroll()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        let big = CGFloat.greatestFiniteMagnitude
+        let v = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+        v.isEditable = false
+        v.isSelectable = true
+        v.isRichText = false
+        v.drawsBackground = false
+        v.textContainerInset = NSSize(width: 6, height: 8)
+        v.minSize = .zero
+        v.maxSize = NSSize(width: big, height: big)
+        v.isVerticallyResizable = true
+        v.isHorizontallyResizable = true
+        v.textContainer?.widthTracksTextView = false
+        v.textContainer?.containerSize = NSSize(width: big, height: big)
+        v.layoutManager?.allowsNonContiguousLayout = true
+        scroll.documentView = v
+        return scroll
+    }
+
+    func updateNSView(_ scroll: Scroll, context: Context) {
+        guard context.coordinator.shown != text, let v = scroll.documentView as? NSTextView else { return }
+        context.coordinator.shown = text
+        v.textStorage?.setAttributedString(CodeText.styled(text, diff: diff))
+    }
+
+    static func styled(_ text: String, diff: Bool) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.minimumLineHeight = lineHeight
+        style.maximumLineHeight = lineHeight
+        func attrs(_ c: NSColor) -> [NSAttributedString.Key: Any] { [.font: font, .paragraphStyle: style, .foregroundColor: c] }
+        let plain = attrs(diff ? NSColor(Theme.muted) : NSColor(white: 0.9, alpha: 1))
+        let plus = attrs(NSColor(Theme.green)), minus = attrs(NSColor(Theme.red)), mark = attrs(NSColor(GHBadge.issueColor))
+        let out = NSMutableAttributedString()
+        let lines = text.split(separator: "\n", maxSplits: maxLines, omittingEmptySubsequences: false)
+        out.beginEditing()
+        for (i, line) in lines.prefix(maxLines).enumerated() {
+            var a = plain
+            if diff {
+                if line.hasPrefix("@@") { a = mark } else if line.hasPrefix("+") { a = plus } else if line.hasPrefix("-") { a = minus }
+            }
+            let cut = line.prefix(maxLine)
+            out.append(NSAttributedString(string: (i == 0 ? "" : "\n") + String(cut) + (cut.endIndex < line.endIndex ? " …" : ""), attributes: a))
+        }
+        if lines.count > maxLines { out.append(NSAttributedString(string: "\n… il resto è su GitHub", attributes: plain)) }
+        out.endEditing()
+        return out
+    }
+}
+
 struct FileRow: View {
     let file: GHFile
     @State private var open = false
 
-    private func color(_ line: String) -> Color {
-        if line.hasPrefix("@@") { return GHBadge.issueColor }
-        if line.hasPrefix("+") { return Theme.green }
-        if line.hasPrefix("-") { return Theme.red }
-        return Theme.muted
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.16)) { open.toggle() }
-            } label: {
+            // Senza animazione: aprire un file lungo non deve ricalcolare tutta la pagina a ogni fotogramma.
+            Button { open.toggle() } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                        .rotationEffect(.degrees(open ? 90 : 0)).foregroundColor(Theme.muted)
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(Theme.muted).frame(width: 10)
                     Text(file.name).font(mono(11)).foregroundColor(.white).lineLimit(1).truncationMode(.head)
                     Spacer(minLength: 8)
                     Text("+\(file.additions)").font(mono(10)).foregroundColor(Theme.green)
@@ -5134,20 +5247,11 @@ struct FileRow: View {
             .modifier(HoverGlow())
             if open {
                 if let p = file.patch {
-                    let lines = p.components(separatedBy: "\n")
-                    ScrollView(.horizontal) {
-                        LazyVStack(alignment: .leading, spacing: 1) {
-                            ForEach(lines.prefix(400).indices, id: \.self) { i in
-                                Text(lines[i].isEmpty ? " " : lines[i]).font(mono(11)).foregroundColor(color(lines[i])).fixedSize()
-                            }
-                            if lines.count > 400 {
-                                Text("… altre \(lines.count - 400) righe su GitHub").font(mono(10)).foregroundColor(Theme.muted)
-                            }
-                        }
-                        .padding(10)
-                    }
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.08)))
-                    .padding(.vertical, 4)
+                    CodeText(text: p, diff: true)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: CodeText.height(p))
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.08)))
+                        .padding(.vertical, 4)
                 } else {
                     Text("File binario o troppo grande: si vede solo su GitHub.")
                         .font(.system(size: 11)).foregroundColor(Theme.muted).padding(8)
@@ -5513,6 +5617,246 @@ struct SearchView: View {
             .onExitCommand { close() }
         }
         .onAppear { focused = true }
+    }
+}
+
+// MARK: - Claude API
+
+struct APIModel: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
+// La chiave la incolla chi usa Plancia: resta nel Portachiavi del Mac e va solo ad api.anthropic.com.
+// Si salva solo dopo che Anthropic l'ha accettata.
+final class ClaudeAPI: ObservableObject {
+    @Published var connected = Keychain.read(Keychain.claude) != nil
+    @Published var models: [APIModel] = []
+    @Published var model = UserDefaults.standard.string(forKey: "apiModel") ?? "" {
+        didSet { UserDefaults.standard.set(model, forKey: "apiModel") }
+    }
+    @Published var busy = false
+    @Published var error: String?
+    @Published var reply: String?
+
+    // Le ultime cifre bastano per riconoscerla.
+    var hint: String { Keychain.read(Keychain.claude).map { "sk-ant-…" + $0.suffix(4) } ?? "" }
+
+    struct Failure: LocalizedError {
+        let text: String
+        var errorDescription: String? { text }
+    }
+
+    private static func call(_ path: String, key: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/" + path)!)
+        req.timeoutInterval = body == nil ? 20 : 120
+        req.setValue(key, forHTTPHeaderField: "x-api-key")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        if let b = body {
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "content-type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: b)
+        }
+        let data: Data, resp: URLResponse
+        do { (data, resp) = try await URLSession.shared.data(for: req) }
+        catch { throw Failure(text: "Anthropic non risponde: controlla la connessione") }
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 200 { return obj }
+        let message = (obj["error"] as? [String: Any])?["message"] as? String ?? ""
+        switch code {
+        case 401: throw Failure(text: "Chiave non valida o disattivata")
+        case 403: throw Failure(text: "Questa chiave non ha il permesso necessario")
+        case 429: throw Failure(text: "Troppe richieste, o limite di spesa raggiunto: riprova più tardi")
+        case 529: throw Failure(text: "Anthropic è sovraccarica: riprova fra poco")
+        default:
+            if message.lowercased().contains("credit balance") { throw Failure(text: "Credito esaurito: ricarica dalla pagina Fatturazione") }
+            throw Failure(text: message.isEmpty ? "Anthropic ha risposto \(code)" : message)
+        }
+    }
+
+    private static func fetchModels(_ key: String) async throws -> [APIModel] {
+        let obj = try await call("models?limit=100", key: key)
+        return (obj["data"] as? [[String: Any]] ?? []).compactMap { m in
+            guard let id = m["id"] as? String else { return nil }
+            return APIModel(id: id, name: m["display_name"] as? String ?? id)
+        }
+    }
+
+    // L'elenco dei modelli serve anche da controllo: non consuma credito.
+    private func load(_ key: String, save: Bool) {
+        if busy { return }
+        busy = true
+        error = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let list = try await ClaudeAPI.fetchModels(key)
+                if save {
+                    guard Keychain.write(key, Keychain.claude) else {
+                        error = "Il Portachiavi non ha salvato la chiave: riprova"
+                        return
+                    }
+                    connected = true
+                }
+                models = list
+                if !list.contains(where: { $0.id == model }) {
+                    // Dal più recente: Sonnet è il compromesso giusto per partire.
+                    model = (list.first(where: { $0.id.contains("sonnet") }) ?? list.first)?.id ?? ""
+                }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func connect(_ raw: String) {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.isEmpty { return }
+        reply = nil
+        if key.hasPrefix("sk-ant-admin") {
+            error = "Questa è una chiave di amministrazione: serve una chiave API normale"
+            return
+        }
+        guard key.hasPrefix("sk-ant-") else {
+            error = "Una chiave API di Claude inizia con sk-ant-"
+            return
+        }
+        load(key, save: true)
+    }
+
+    func reload() {
+        guard let key = Keychain.read(Keychain.claude) else { connected = false; return }
+        load(key, save: false)
+    }
+
+    func disconnect() {
+        Keychain.delete(Keychain.claude)
+        connected = false
+        models = []
+        error = nil
+        reply = nil
+    }
+
+    // Una richiesta a Claude con la chiave e il modello scelti.
+    func send(_ prompt: String, maxTokens: Int) async throws -> (text: String, input: Int, output: Int) {
+        guard let key = Keychain.read(Keychain.claude) else { throw Failure(text: "Manca la chiave API") }
+        guard !model.isEmpty else { throw Failure(text: "Scegli un modello") }
+        let obj = try await ClaudeAPI.call("messages", key: key, body: [
+            "model": model, "max_tokens": maxTokens,
+            "messages": [["role": "user", "content": prompt]]
+        ])
+        let text = (obj["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined()
+        let u = obj["usage"] as? [String: Any]
+        return (text, u?["input_tokens"] as? Int ?? 0, u?["output_tokens"] as? Int ?? 0)
+    }
+
+    func test() {
+        if busy { return }
+        busy = true
+        error = nil
+        reply = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let r = try await send("Rispondi in italiano con una sola frase molto breve: conferma che il collegamento con Plancia funziona.", maxTokens: 1000)
+                reply = r.text + "\n(\(r.input + r.output) token)"
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var api: ClaudeAPI
+    @EnvironmentObject var hub: Hub
+    @State private var key = ""
+
+    private func open(_ s: String) {
+        if let u = URL(string: s) { NSWorkspace.shared.open(u) }
+    }
+
+    private func connect() {
+        api.connect(key)
+        key = ""
+    }
+
+    @ViewBuilder private var setup: some View {
+        Text("Crea una chiave sul sito di Anthropic e incollala qui. Resta nel Portachiavi del Mac e viene inviata solo ad Anthropic.")
+            .font(.system(size: 12)).foregroundColor(Theme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        SecureField("sk-ant-…", text: $key)
+            .textFieldStyle(.plain)
+            .font(mono(12))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.12)))
+            .onSubmit { connect() }
+        HStack(spacing: 8) {
+            Button("Collega") { connect() }
+                .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
+                .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || api.busy)
+            Button("Crea una chiave ↗") { open("https://platform.claude.com/settings/keys") }.buttonStyle(SoftButton())
+        }
+    }
+
+    @ViewBuilder private var ready: some View {
+        HStack(spacing: 8) {
+            Circle().fill(Theme.green).frame(width: 7, height: 7)
+            Text("Chiave salvata").font(.system(size: 13, weight: .medium))
+            Text(api.hint).font(mono(11)).foregroundColor(Theme.muted)
+        }
+        if !api.models.isEmpty {
+            Picker("Modello", selection: $api.model) {
+                ForEach(api.models) { Text($0.name).tag($0.id) }
+            }
+            .frame(maxWidth: 320)
+        }
+        HStack(spacing: 8) {
+            Button("Invia una prova") { api.test() }
+                .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
+                .disabled(api.busy || api.model.isEmpty)
+                .help("Manda un messaggio breve al modello scelto. Usa pochissimo credito.")
+            Button("Fatturazione ↗") { open("https://platform.claude.com/settings/billing") }.buttonStyle(SoftButton())
+            Spacer()
+            Button("Rimuovi la chiave") { api.disconnect() }.buttonStyle(SoftButton(tint: Theme.red))
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.6).contentShape(Rectangle()).onTapGesture { hub.showSettings = false }
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Impostazioni").font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                    IconButton(symbol: "xmark", help: "Chiudi (Esc)") { hub.showSettings = false }
+                }
+                HStack(spacing: 8) {
+                    Text("Claude API").font(.system(size: 14, weight: .semibold))
+                    if api.busy { ProgressView().controlSize(.small) }
+                }
+                if api.connected { ready } else { setup }
+                if let r = api.reply {
+                    Text(r).font(.system(size: 12)).foregroundColor(.white)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.12)))
+                }
+                if let e = api.error {
+                    Text(e).font(.system(size: 12)).foregroundColor(Theme.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("Il credito API è separato dall'abbonamento Claude delle tab.")
+                    .font(.system(size: 11)).foregroundColor(Theme.muted)
+            }
+            .padding(22)
+            .frame(width: 540)
+            .background(RoundedRectangle(cornerRadius: 14).fill(Color(white: 0.075)))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.border, lineWidth: 1).allowsHitTesting(false))
+            .padding(.top, 110)
+        }
+        .background(Button("") { hub.showSettings = false }.keyboardShortcut(.cancelAction).opacity(0))
+        .onAppear { if api.connected { api.reload() } }
     }
 }
 
@@ -5909,6 +6253,7 @@ struct RootView: View {
         }
         .overlay {
             if hub.showSearch { SearchView() }
+            if hub.showSettings { SettingsView(api: hub.api) }
         }
         .ignoresSafeArea()
     }
@@ -5940,6 +6285,9 @@ struct PlanciaApp: App {
                         }
                     }
                 }
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button("Impostazioni…") { hub.openSettings() }.keyboardShortcut(",")
             }
             CommandGroup(replacing: .newItem) {
                 Button("Cerca…") { hub.openSearch() }.keyboardShortcut("k")
