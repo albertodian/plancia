@@ -1,0 +1,46 @@
+<img src="icon.png" width="96" alt="Plancia icon">
+
+# Plancia
+
+A native macOS workspace that keeps Codex, Claude and your other apps in one window, next to your tasks and your GitHub work.
+
+Plancia docks the **real** app windows, not web versions. The interface is in Italian.
+
+## What it does
+
+- **Tabs for real apps.** Codex, Claude, Warp or any other app, docked in one window. Several Codex or Claude accounts can stay open at once, each with its own profile.
+- **A dashboard.** Projects, a kanban board, a list view, and export to Markdown or JSON.
+- **GitHub.** Open issues and pull requests that concern you, with a preview of description, files and comments. Drag one onto the board to add it.
+- **Codex on a task.** Starts `codex exec` on a card, in the matching project folder, after you confirm.
+- **Local servers and memory.** Shows the servers your apps left running and how much memory each profile uses.
+- **Desktops.** Moves Plancia and its docked apps to another desktop or display.
+
+## Requirements
+
+- macOS 13 or later
+- Xcode, to build it
+- The Codex and Claude desktop apps, if you want those tabs
+
+## Build
+
+1. Open `Hub.xcodeproj` in Xcode.
+2. In **Signing & Capabilities**, choose your own team. A stable signature matters: without it macOS asks for the Accessibility permission again after every build.
+3. Press Run.
+4. Allow Plancia in **System Settings > Privacy & Security > Accessibility**. It needs this to place the other apps' windows.
+
+GitHub is optional. Paste a personal access token in the GitHub column; it is stored in the macOS Keychain.
+
+## Good to know
+
+- **Private macOS functions.** Listing desktops and moving apps between them uses undocumented SkyLight functions and a synthetic trackpad gesture. A macOS update can break this part.
+- **Your data stays on your Mac.** Tasks and profiles live in `~/Library/Application Support/Hub`. Plancia talks to GitHub directly, and to Codex through its own command-line tool.
+- **Closing a tab closes the app** docked in it.
+- Plancia is an independent project, not affiliated with OpenAI, Anthropic or GitHub.
+
+## Project icons
+
+To give a project its own logo, right-click it and choose *Cambia icona…*. An image set named `project-<name>` in the asset catalog is also picked up automatically and is ignored by git.
+
+## License
+
+[MIT](LICENSE)

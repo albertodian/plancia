@@ -1,0 +1,5206 @@
+import SwiftUI
+import AppKit
+import ApplicationServices
+import UniformTypeIdentifiers
+import Security
+
+// MARK: - Modello
+
+enum Kind: String {
+    case codex, claude, app
+
+    var title: String {
+        switch self {
+        case .codex: return "Codex"
+        case .claude: return "Claude"
+        case .app: return "App"
+        }
+    }
+    var glyph: String {
+        switch self {
+        case .codex: return ">_"
+        case .claude: return "cl"
+        case .app: return "▢"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .codex: return Color(red: 0.49, green: 0.83, blue: 0.99)
+        case .claude: return Color(red: 0.99, green: 0.73, blue: 0.45)
+        case .app: return Color(red: 0.78, green: 0.72, blue: 0.98)
+        }
+    }
+    var defaultPath: String { "/Applications/\(title).app" }
+}
+
+enum Theme {
+    static let bg = Color.black
+    static let bar = Color.black
+    static let border = Color(white: 0.20)
+    static let line = Color(white: 0.11)
+    static let tabOn = Color(white: 0.12)
+    static let tabHover = Color(white: 0.065)
+    static let panel = Color(white: 0.055)
+    static let muted = Color(red: 0.58, green: 0.58, blue: 0.62)
+    static let lime = Color(red: 0.639, green: 0.902, blue: 0.208)
+    static let green = Color(red: 0.29, green: 0.87, blue: 0.5)
+    static let amber = Color(red: 0.984, green: 0.749, blue: 0.141)
+    static let red = Color(red: 0.97, green: 0.44, blue: 0.44)
+}
+
+func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+    .system(size: size, weight: weight, design: .monospaced)
+}
+
+struct UsageWindow {
+    var usedPercent: Double
+    var label: String
+    var resetsAt: Date?
+    var remaining: Double { max(0, min(100, 100 - usedPercent)) }
+}
+
+struct UsageInfo {
+    var primary: UsageWindow?
+    var secondary: UsageWindow?
+    var email: String?
+}
+
+final class Instance: ObservableObject, Identifiable {
+    let id = UUID()
+    let kind: Kind
+    let name: String
+    let dataDir: URL
+    let title: String
+    let appPath: String?
+    var app: NSRunningApplication?
+    @Published var status = "ibernato"
+    @Published var dockNote = ""
+    @Published var label: String
+    @Published var accountEmail: String?
+    @Published var usage: UsageInfo?
+    @Published var usageNote: String?
+    @Published var ramMB: Double = 0
+    @Published var serverCount: Int = 0
+    @Published var busy = false        // Codex sta lavorando a un compito
+    @Published var unread = false      // ha finito mentre guardavi altro
+    var lastDone: Date?
+    var watchReady = false
+    var launchedAt: Date?
+    var wasOpen = false                // app normale già aperta prima di Plancia: non va chiusa
+    var corrected = false              // ha già rubato il fuoco una volta dopo l'avvio
+
+    var glyph: String { kind == .app ? String(title.prefix(2)).lowercased() : kind.glyph }
+    var color: Color { kind.color }
+
+    var displayName: String {
+        if !label.isEmpty { return label }
+        if let e = accountEmail, !e.isEmpty { return e }
+        return kind == .app ? title : name
+    }
+
+    init(kind: Kind, name: String, dataDir: URL, label: String = "", email: String? = nil,
+         title: String? = nil, appPath: String? = nil) {
+        self.kind = kind
+        self.name = name
+        self.dataDir = dataDir
+        self.label = label
+        self.accountEmail = email
+        self.title = title ?? kind.title
+        self.appPath = appPath
+    }
+}
+
+struct ServerInfo: Identifiable {
+    enum Reason: Equatable {
+        case orphan, duplicate, idle(Int)
+        var text: String {
+            switch self {
+            case .orphan: return "orfano"
+            case .duplicate: return "duplicato"
+            case .idle(let m): return "inattivo da \(m) min"
+            }
+        }
+    }
+
+    let pid: Int32
+    let ports: [Int]
+    let command: String
+    let project: String
+    let cwd: String
+    let rssMB: Double
+    let age: Int
+    let clients: Int
+    let orphan: Bool
+    let ownerID: UUID
+    let tree: [Int32]
+    var reason: Reason?
+    var id: Int32 { pid }
+}
+
+// MARK: - Utilità
+
+final class Box<T> {
+    var value: T
+    init(_ v: T) { value = v }
+}
+
+func fmtMB(_ mb: Double) -> String {
+    if mb >= 1024 { return String(format: "%.1f GB", mb / 1024) }
+    return "\(Int(mb.rounded())) MB"
+}
+
+func barString(_ percent: Double, cells: Int = 5) -> String {
+    let filled = max(0, min(cells, Int((percent / 100 * Double(cells)).rounded())))
+    return String(repeating: "▓", count: filled) + String(repeating: "░", count: cells - filled)
+}
+
+func usageColor(_ remaining: Double) -> Color {
+    remaining < 15 ? Theme.red : (remaining < 35 ? Theme.amber : Theme.lime)
+}
+
+func remainingText(_ d: Date) -> String {
+    let s = Int(d.timeIntervalSinceNow)
+    if s <= 0 { return "tra poco" }
+    let h = s / 3600
+    let m = (s % 3600) / 60
+    if h >= 24 { return "\(h / 24)g \(h % 24)h" }
+    return "\(h)h \(m)m"
+}
+
+// Esegue un programma e ne restituisce l'output (con limite di tempo).
+func runTool(_ path: String, _ args: [String], timeout: TimeInterval = 6) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    let done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in done.signal() }
+    do { try p.run() } catch { return nil }
+
+    let box = Box(Data())
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global().async {
+        box.value = pipe.fileHandleForReading.readDataToEndOfFile()
+        group.leave()
+    }
+    if done.wait(timeout: .now() + timeout) == .timedOut { p.terminate() }
+    _ = group.wait(timeout: .now() + 2)
+    return String(data: box.value, encoding: .utf8)
+}
+
+// MARK: - Memoria di sistema
+
+func systemMemory() -> (used: Double, total: Double) {
+    let gb = 1_073_741_824.0
+    let total = Double(ProcessInfo.processInfo.physicalMemory)
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    var stats = vm_statistics64_data_t()
+    let kr = withUnsafeMutablePointer(to: &stats) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else { return (0, total / gb) }
+    let page = Double(getpagesize())
+    let used = (Double(stats.internal_page_count) - Double(stats.purgeable_count)
+                + Double(stats.wire_count) + Double(stats.compressor_page_count)) * page
+    return (used / gb, total / gb)
+}
+
+// 1 = normale, 2 = alta, 4 = critica
+func memoryPressure() -> Int {
+    var level: Int32 = 1
+    var size = MemoryLayout<Int32>.size
+    if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) != 0 { return 1 }
+    return Int(level)
+}
+
+// Variabili d'ambiente di un processo dello stesso utente.
+func environmentOf(_ pid: Int32) -> [String] {
+    var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+    var size = 0
+    guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 8 else { return [] }
+    var buf = [UInt8](repeating: 0, count: size)
+    guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > 8 else { return [] }
+    var argc: Int32 = 0
+    memcpy(&argc, buf, MemoryLayout<Int32>.size)
+    var i = MemoryLayout<Int32>.size
+    while i < size && buf[i] != 0 { i += 1 }      // percorso dell'eseguibile
+    while i < size && buf[i] == 0 { i += 1 }      // riempimento
+    var strings: [String] = []
+    var start = i
+    while i < size {
+        if buf[i] == 0 {
+            strings.append(String(decoding: buf[start..<i], as: UTF8.self))
+            start = i + 1
+        }
+        i += 1
+    }
+    let n = max(0, Int(argc))
+    return strings.count > n ? Array(strings.dropFirst(n)) : []
+}
+
+// MARK: - Processi e server
+
+struct PSRow {
+    let pid: Int32
+    let ppid: Int32
+    let rssKB: Double
+    let age: Int
+    let command: String
+}
+
+func parseEtime(_ s: String) -> Int {
+    var days = 0
+    var rest = s
+    if let dash = s.firstIndex(of: "-") {
+        days = Int(s[..<dash]) ?? 0
+        rest = String(s[s.index(after: dash)...])
+    }
+    var sec = 0
+    for part in rest.split(separator: ":") { sec = sec * 60 + (Int(part) ?? 0) }
+    return days * 86400 + sec
+}
+
+func readProcesses() -> [PSRow] {
+    guard let out = runTool("/bin/ps", ["-axwwo", "pid=,ppid=,rss=,etime=,command="]) else { return [] }
+    var rows: [PSRow] = []
+    for line in out.split(separator: "\n") {
+        let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
+        guard parts.count >= 4, let pid = Int32(parts[0]), let ppid = Int32(parts[1]), let rss = Double(parts[2]) else { continue }
+        let cmd = parts.count > 4 ? String(parts[4]).trimmingCharacters(in: .whitespaces) : ""
+        rows.append(PSRow(pid: pid, ppid: ppid, rssKB: rss, age: parseEtime(String(parts[3])), command: cmd))
+    }
+    return rows
+}
+
+// Processo principale di un profilo già aperto: si riconosce dalla cartella dati passata all'avvio.
+func runningPID(dataDir: URL, in rows: [PSRow]) -> pid_t? {
+    let flag = "--user-data-dir=" + dataDir.appendingPathComponent("electron").path
+    return rows.first(where: {
+        $0.command.contains(flag) && !$0.command.contains("--type=") && $0.command.contains(".app/Contents/MacOS/")
+    })?.pid
+}
+
+// L'app aperta normalmente, cioè senza una cartella dati separata.
+func mainPID(appURL: URL, in rows: [PSRow]) -> pid_t? {
+    guard let id = Bundle(url: appURL)?.bundleIdentifier else { return nil }
+    let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: id).map { $0.processIdentifier })
+    return rows.first(where: {
+        pids.contains($0.pid) && !$0.command.contains("--user-data-dir=") && !$0.command.contains("--type=")
+    })?.pid
+}
+
+func shortCommand(_ cmd: String) -> String {
+    let toks = cmd.split(separator: " ").map { String($0) }
+    guard let first = toks.first else { return "?" }
+    let exe = (first as NSString).lastPathComponent
+    let runners = ["node", "python", "python3", "ruby", "bun", "deno", "php", "java", "npm", "npx", "pnpm", "yarn"]
+    if runners.contains(exe), let arg = toks.dropFirst().first(where: { !$0.hasPrefix("-") }) {
+        return String("\(exe) \((arg as NSString).lastPathComponent)".prefix(30))
+    }
+    return String(exe.prefix(30))
+}
+
+// Processi interni delle app (Electron, helper, app-server): mai toccarli.
+func isAppInternal(_ cmd: String) -> Bool {
+    cmd.contains(".app/Contents/MacOS/") || cmd.contains(".app/Contents/Frameworks/")
+        || (cmd.split(separator: " ").first.map { (String($0) as NSString).lastPathComponent == "codex" } ?? false)
+}
+
+struct SystemSnapshot {
+    var usedGB = 0.0
+    var totalGB = 0.0
+    var pressure = 1
+    var ramByInstance: [UUID: Double] = [:]
+    var servers: [ServerInfo] = []
+
+    static func collect(roots: [(UUID, Int32)], names: [String: UUID], order: [UUID]) -> SystemSnapshot {
+        var snap = SystemSnapshot()
+        let mem = systemMemory()
+        snap.usedGB = mem.used
+        snap.totalGB = mem.total
+        snap.pressure = memoryPressure()
+
+        let rows = readProcesses()
+        var byPID: [Int32: PSRow] = [:]
+        var children: [Int32: [Int32]] = [:]
+        for r in rows {
+            byPID[r.pid] = r
+            children[r.ppid, default: []].append(r.pid)
+        }
+        func subtree(_ root: Int32) -> [Int32] {
+            var out: [Int32] = [root]
+            var i = 0
+            while i < out.count && out.count < 5000 {
+                out.append(contentsOf: children[out[i]] ?? [])
+                i += 1
+            }
+            return out
+        }
+
+        // RAM per profilo (somma dell'intero albero di processi)
+        var owner: [Int32: UUID] = [:]
+        for (id, pid) in roots {
+            var kb = 0.0
+            for p in subtree(pid) {
+                kb += byPID[p]?.rssKB ?? 0
+                owner[p] = id
+            }
+            snap.ramByInstance[id] = kb / 1024
+        }
+
+        // Server in ascolto
+        var listen: [Int32: Set<Int>] = [:]
+        if let out = runTool("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"]) {
+            var cur: Int32 = 0
+            for line in out.split(separator: "\n") {
+                guard let f = line.first else { continue }
+                let v = String(line.dropFirst())
+                if f == "p" { cur = Int32(v) ?? 0 }
+                else if f == "n", cur != 0, let port = Int(v.split(separator: ":").last ?? "") {
+                    listen[cur, default: []].insert(port)
+                }
+            }
+        }
+        if listen.isEmpty { return snap }
+
+        // Connessioni attive verso ciascuna porta
+        var established: [Int: Int] = [:]
+        if let out = runTool("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "n"]) {
+            for line in out.split(separator: "\n") where line.first == "n" {
+                let v = String(line.dropFirst())
+                guard let local = v.components(separatedBy: "->").first,
+                      let port = Int(local.split(separator: ":").last ?? "") else { continue }
+                established[port, default: 0] += 1
+            }
+        }
+
+        // Server orfani: li riconosco dalla variabile HUB_PROFILE ereditata dal profilo
+        for pid in listen.keys where owner[pid] == nil {
+            let env = environmentOf(pid)
+            if let tag = env.first(where: { $0.hasPrefix("HUB_PROFILE=") }),
+               let id = names[String(tag.dropFirst(12))] {
+                owner[pid] = id
+            }
+        }
+
+        let pids = listen.keys.filter { pid in
+            guard owner[pid] != nil, let row = byPID[pid] else { return false }
+            return !isAppInternal(row.command)
+        }
+        if pids.isEmpty { return snap }
+
+        var cwds: [Int32: String] = [:]
+        if let out = runTool("/usr/sbin/lsof", ["-a", "-d", "cwd", "-F", "pn", "-p", pids.map { String($0) }.joined(separator: ",")]) {
+            var cur: Int32 = 0
+            for line in out.split(separator: "\n") {
+                guard let f = line.first else { continue }
+                let v = String(line.dropFirst())
+                if f == "p" { cur = Int32(v) ?? 0 }
+                else if f == "n" { cwds[cur] = v }
+            }
+        }
+
+        var list: [ServerInfo] = []
+        for pid in pids {
+            guard let id = owner[pid], let row = byPID[pid] else { continue }
+            let ports = (listen[pid] ?? []).sorted()
+            let tree = subtree(pid)
+            var kb = 0.0
+            for p in tree { kb += byPID[p]?.rssKB ?? 0 }
+            let cwd = cwds[pid] ?? ""
+            var project = (cwd as NSString).lastPathComponent
+            if cwd.isEmpty || cwd == "/" || cwd == NSHomeDirectory() { project = "?" }
+            list.append(ServerInfo(
+                pid: pid, ports: ports, command: shortCommand(row.command), project: project, cwd: cwd,
+                rssMB: kb / 1024, age: row.age,
+                clients: ports.reduce(0) { $0 + (established[$1] ?? 0) },
+                orphan: row.ppid == 1, ownerID: id, tree: tree, reason: nil))
+        }
+
+        // Duplicati: stesso profilo, stessa cartella di progetto, stesso comando. Resta il più recente.
+        var groups: [String: [Int]] = [:]
+        for (i, s) in list.enumerated() where s.project != "?" {
+            groups["\(s.ownerID)|\(s.project)|\(s.command)", default: []].append(i)
+        }
+        var older = Set<Int>()
+        for (_, idxs) in groups where idxs.count > 1 {
+            let sorted = idxs.sorted { list[$0].age < list[$1].age }
+            for i in sorted.dropFirst() { older.insert(i) }
+        }
+        for i in list.indices {
+            let s = list[i]
+            guard s.clients == 0 else { continue }      // se qualcuno è connesso, non si tocca
+            if s.orphan { list[i].reason = .orphan }
+            else if older.contains(i) { list[i].reason = .duplicate }
+            else if s.age > 1800 { list[i].reason = .idle(s.age / 60) }
+        }
+
+        list.sort {
+            let a = order.firstIndex(of: $0.ownerID) ?? 0
+            let b = order.firstIndex(of: $1.ownerID) ?? 0
+            return a != b ? a < b : ($0.ports.first ?? 0) < ($1.ports.first ?? 0)
+        }
+        snap.servers = list
+        return snap
+    }
+}
+
+// MARK: - Uso dei modelli (Codex)
+
+// Codex espone i limiti dell'account con il suo app-server (JSON-RPC su stdin/stdout).
+final class Collector {
+    private let lock = NSLock()
+    private var buffer = ""
+    private var responses: [Int: [String: Any]] = [:]
+
+    func feed(_ data: Data) {
+        guard let s = String(data: data, encoding: .utf8) else { return }
+        lock.lock(); defer { lock.unlock() }
+        buffer += s
+        while let nl = buffer.firstIndex(of: "\n") {
+            let line = String(buffer[buffer.startIndex..<nl])
+            buffer.removeSubrange(buffer.startIndex...nl)
+            if let d = line.data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+               obj["method"] == nil, let id = (obj["id"] as? NSNumber)?.intValue {
+                responses[id] = obj
+            }
+        }
+    }
+
+    func response(_ id: Int) -> [String: Any]? {
+        lock.lock(); defer { lock.unlock() }
+        return responses[id]
+    }
+
+    func wait(_ ids: [Int], timeout: TimeInterval) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            if ids.allSatisfy({ response($0) != nil }) { return true }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return false
+    }
+}
+
+enum CodexUsage {
+    static func findBinary(appURL: URL?) -> String? {
+        let fm = FileManager.default
+        if let saved = UserDefaults.standard.string(forKey: "codexBin"), fm.isExecutableFile(atPath: saved) { return saved }
+
+        var candidates: [String] = []
+        if let app = appURL {
+            candidates.append(app.appendingPathComponent("Contents/Resources/codex").path)
+            candidates.append(app.appendingPathComponent("Contents/Resources/bin/codex").path)
+        }
+        candidates += ["/opt/homebrew/bin/codex", "/usr/local/bin/codex",
+                       NSHomeDirectory() + "/.codex/bin/codex", NSHomeDirectory() + "/.local/bin/codex"]
+
+        if let app = appURL, let out = runTool("/usr/bin/find",
+            [app.appendingPathComponent("Contents").path, "-type", "f", "-name", "codex", "-perm", "-100"], timeout: 8) {
+            for line in out.split(separator: "\n") { candidates.append(String(line)) }
+        }
+
+        for c in candidates {
+            // L'eseguibile principale dell'app Electron sta in Contents/MacOS: non va mai lanciato da qui.
+            if c.contains(".app/Contents/MacOS/") { continue }
+            guard fm.isExecutableFile(atPath: c) else { continue }
+            if let v = runTool(c, ["--version"], timeout: 5), v.lowercased().contains("codex") {
+                UserDefaults.standard.set(c, forKey: "codexBin")
+                return c
+            }
+        }
+        return nil
+    }
+
+    private static func window(_ any: Any?, fallback: String) -> UsageWindow? {
+        guard let d = any as? [String: Any], let used = (d["usedPercent"] as? NSNumber)?.doubleValue else { return nil }
+        var label = fallback
+        if let m = (d["windowDurationMins"] as? NSNumber)?.intValue {
+            label = m >= 2880 ? "7g" : (m >= 60 ? "\(m / 60)h" : "\(m)m")
+        }
+        let reset = (d["resetsAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        return UsageWindow(usedPercent: used, label: label, resetsAt: reset)
+    }
+
+    static func fetch(bin: String, home: String) -> (UsageInfo?, String?) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["app-server"]
+        var env = ProcessInfo.processInfo.environment
+        env["CODEX_HOME"] = home
+        p.environment = env
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+
+        let col = Collector()
+        outPipe.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if !d.isEmpty { col.feed(d) }
+        }
+        do { try p.run() } catch { return (nil, "avvio fallito") }
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            if p.isRunning { p.terminate() }
+        }
+
+        func send(_ obj: [String: Any]) {
+            guard var d = try? JSONSerialization.data(withJSONObject: obj) else { return }
+            d.append(0x0A)
+            try? inPipe.fileHandleForWriting.write(contentsOf: d)
+        }
+
+        send(["method": "initialize", "id": 0,
+              "params": ["clientInfo": ["name": "hub", "title": "Plancia", "version": "1.0"]]])
+        guard col.wait([0], timeout: 8) else { return (nil, "codex non risponde") }
+        send(["method": "initialized", "params": [String: Any]()])
+        send(["method": "account/read", "id": 1, "params": ["refreshToken": false]])
+        send(["method": "account/rateLimits/read", "id": 2])
+        _ = col.wait([1, 2], timeout: 12)
+
+        var info = UsageInfo()
+        if let acc = (col.response(1)?["result"] as? [String: Any])?["account"] as? [String: Any] {
+            info.email = acc["email"] as? String
+        }
+        guard let r2 = col.response(2) else { return (nil, "limiti non letti") }
+        if let err = r2["error"] as? [String: Any] {
+            return (nil, (err["message"] as? String) ?? "errore codex")
+        }
+        let res = r2["result"] as? [String: Any]
+        let rl = (res?["rateLimits"] as? [String: Any])
+            ?? ((res?["rateLimitsByLimitId"] as? [String: Any])?["codex"] as? [String: Any])
+        info.primary = window(rl?["primary"], fallback: "5h")
+        info.secondary = window(rl?["secondary"], fallback: "7g")
+        if info.primary == nil && info.secondary == nil { return (info, "uso non disponibile") }
+        return (info, nil)
+    }
+}
+
+
+// MARK: - Dashboard: dati
+
+struct Project: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var path: String = ""
+    var icon: String?          // "sf:<simbolo>" oppure "file:<nome>" nella cartella icons; nil = automatica
+}
+
+enum TaskState: String, Codable, CaseIterable {
+    case todo, doing, done
+
+    var title: String {
+        switch self {
+        case .todo: return "Da fare"
+        case .doing: return "In corso"
+        case .done: return "Fatto"
+        }
+    }
+}
+
+struct TaskItem: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var title: String
+    var state: TaskState = .todo
+    var projectID: UUID?
+    var created = Date()
+    var doneAt: Date?
+    var result: String?
+    var ghKey: String?
+    var url: String?
+    var isPR: Bool { url?.contains("/pull/") ?? false }
+}
+
+struct NoteItem: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var day: String
+    var text: String
+}
+
+struct DataFile: Codable {
+    var projects: [Project] = []
+    var tasks: [TaskItem] = []
+    var notes: [NoteItem] = []
+    var summaries: [String: String] = [:]
+}
+
+func dayKey(_ d: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: d)
+}
+
+// Tutto ciò che scrivi nella tab "La mia" sta in un solo file JSON locale.
+final class Store: ObservableObject {
+    @Published var data = DataFile() { didSet { scheduleSave() } }
+    @Published var selectedProject: UUID?
+    @Published var running = Set<UUID>()      // compiti in corso con Codex (non salvato)
+
+    private let url: URL
+    private var saveWork: DispatchWorkItem?
+
+    init(dir: URL) {
+        url = dir.appendingPathComponent("plancia.json")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Store.backup(file: url, dir: dir)
+        if let d = try? Data(contentsOf: url), let f = try? JSONDecoder().decode(DataFile.self, from: d) {
+            data = f
+        }
+    }
+
+    // Una copia al giorno dei tuoi dati, conservate le ultime 14 (cartella "backups" accanto al file).
+    private static func backup(file: URL, dir: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: file.path) else { return }
+        let bdir = dir.appendingPathComponent("backups", isDirectory: true)
+        try? fm.createDirectory(at: bdir, withIntermediateDirectories: true)
+        let target = bdir.appendingPathComponent("plancia-" + dayKey(Date()) + ".json")
+        if !fm.fileExists(atPath: target.path) { try? fm.copyItem(at: file, to: target) }
+        if let items = try? fm.contentsOfDirectory(atPath: bdir.path) {
+            let old = items.filter { $0.hasPrefix("plancia-") }.sorted().dropLast(14)
+            for f in old { try? fm.removeItem(at: bdir.appendingPathComponent(f)) }
+        }
+    }
+
+    private func scheduleSave() {
+        saveWork?.cancel()
+        let snapshot = data
+        let target = url
+        let work = DispatchWorkItem {
+            if let d = try? JSONEncoder().encode(snapshot) {
+                try? d.write(to: target, options: .atomic)
+            }
+        }
+        saveWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    func projectName(_ id: UUID?) -> String? {
+        guard let id = id else { return nil }
+        return data.projects.first(where: { $0.id == id })?.name
+    }
+
+    func addProject(_ name: String) {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty else { return }
+        let p = Project(name: n)
+        data.projects.append(p)
+        selectedProject = p.id
+    }
+
+    func removeProject(_ p: Project) {
+        data.projects.removeAll { $0.id == p.id }
+        for i in data.tasks.indices where data.tasks[i].projectID == p.id {
+            data.tasks[i].projectID = nil
+        }
+        if selectedProject == p.id { selectedProject = nil }
+    }
+
+    func setIcon(_ p: Project, _ icon: String?) {
+        guard let i = data.projects.firstIndex(where: { $0.id == p.id }) else { return }
+        data.projects[i].icon = icon
+    }
+
+    // Copia l'immagine scelta, ridotta, fra i dati di Plancia: l'originale si può spostare o cancellare.
+    func setIcon(_ p: Project, image url: URL) {
+        guard let src = NSImage(contentsOf: url), src.size.width > 0, src.size.height > 0 else { return }
+        let side: CGFloat = 256
+        let k = min(side / src.size.width, side / src.size.height)
+        let size = NSSize(width: src.size.width * k, height: src.size.height * k)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(side), pixelsHigh: Int(side), bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        src.draw(in: NSRect(x: (side - size.width) / 2, y: (side - size.height) / 2, width: size.width, height: size.height))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return }
+        try? FileManager.default.createDirectory(at: ProjectIcon.dir, withIntermediateDirectories: true)
+        let name = UUID().uuidString + ".png"
+        guard (try? png.write(to: ProjectIcon.dir.appendingPathComponent(name))) != nil else { return }
+        setIcon(p, "file:" + name)
+    }
+
+    func setPath(_ p: Project, _ path: String) {
+        guard let i = data.projects.firstIndex(where: { $0.id == p.id }) else { return }
+        data.projects[i].path = path
+    }
+
+    func addTask(_ title: String) {
+        let t = title.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return }
+        data.tasks.append(TaskItem(title: t, projectID: selectedProject))
+    }
+
+    func setState(_ id: UUID, _ s: TaskState) {
+        guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
+        if data.tasks[i].state == s { return }
+        data.tasks[i].state = s
+        data.tasks[i].doneAt = (s == .done) ? Date() : nil
+    }
+
+    func deleteTask(_ id: UUID) {
+        data.tasks.removeAll { $0.id == id }
+    }
+
+}
+
+enum Journal {
+    static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    static let iso: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    static func parse(_ s: String) -> Date? { isoFrac.date(from: s) ?? iso.date(from: s) }
+}
+
+// Controlla se Codex sta lavorando o ha appena finito, leggendo la coda dell'ultimo file di sessione.
+enum CodexWatch {
+    struct State {
+        var busy: Bool
+        var lastDone: Date?
+    }
+
+    static func check(home: String) -> State? {
+        let fm = FileManager.default
+        var bestPath: String?
+        var bestDate = Date.distantPast
+        for offset in [0, -1] {
+            guard let d = Calendar.current.date(byAdding: .day, value: offset, to: Date()) else { continue }
+            let c = Calendar.current.dateComponents([.year, .month, .day], from: d)
+            let dir = home + "/sessions/" + String(format: "%04d/%02d/%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for f in files where f.hasSuffix(".jsonl") {
+                let p = dir + "/" + f
+                if let m = (try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date, m > bestDate {
+                    bestDate = m
+                    bestPath = p
+                }
+            }
+        }
+        guard let path = bestPath, let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let start: UInt64 = size > 65536 ? size - 65536 : 0
+        try? fh.seek(toOffset: start)
+        let data = fh.readDataToEndOfFile()
+        let text = String(decoding: data, as: UTF8.self)
+
+        var busy = false
+        var lastDone: Date?
+        for line in text.split(separator: "\n") {
+            if line.contains("\"task_complete\"") || line.contains("\"turn_complete\"") {
+                busy = false
+                if let d = String(line).data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                   let ts = obj["timestamp"] as? String {
+                    lastDone = Journal.parse(ts) ?? lastDone
+                }
+            } else if line.contains("\"turn_aborted\"") {
+                busy = false
+            } else if line.contains("\"task_started\"") || line.contains("\"turn_started\"") {
+                busy = true
+            }
+        }
+        if busy && Date().timeIntervalSince(bestDate) > 600 { busy = false }
+        return State(busy: busy, lastDone: lastDone)
+    }
+}
+
+// Riepilogo scritto: fa lavorare il tuo Codex (usa il tuo limite, solo quando premi il pulsante).
+extension CodexUsage {
+    static func exec(bin: String, home: String, prompt: String, timeout: TimeInterval = 180) -> String? {
+        let out = NSTemporaryDirectory() + "plancia-" + UUID().uuidString + ".txt"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["exec", "--skip-git-repo-check", "--sandbox", "read-only",
+                       "--output-last-message", out, prompt]
+        var env = ProcessInfo.processInfo.environment
+        env["CODEX_HOME"] = home
+        p.environment = env
+        p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        do { try p.run() } catch { return nil }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            return nil
+        }
+        defer { try? FileManager.default.removeItem(atPath: out) }
+        guard let s = try? String(contentsOfFile: out, encoding: .utf8) else { return nil }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Gestore istanze e aggancio finestre
+
+final class Hub: ObservableObject {
+    @Published var instances: [Instance] = []
+    @Published var activeID: UUID?            // nil = la tab "La mia"
+    @Published var accessibilityOK = false
+    @Published var screenCount = NSScreen.screens.count
+    @Published var desks: [DeskDisplay] = []
+    @Published var relocating = false
+    @Published var lookingFor: UUID?                        // compito di cui si sta cercando la cartella
+    @Published var hole: CGRect?                         // parte trasparente, in coordinate del centro
+    private var lastFollow = Date.distantPast
+    var toldEverywhere = false
+    @Published var showSearch = false
+    @Published var panel: String?                        // pannello aperto in basso: "server" o "ram"
+    private var lastForward = Date.distantPast
+
+    // Un clic nella parte trasparente è per l'app che si vede sotto: la si porta davanti e si ripete il clic.
+    fileprivate func forwardClick(_ e: NSEvent) -> Bool {
+        guard let w = barWindow, e.window === w, !showSearch, let h = hole, let id = activeID,
+              let inst = instances.first(where: { $0.id == id }), let primary = NSScreen.screens.first else { return false }
+        let p = CGPoint(x: e.locationInWindow.x, y: w.frame.height - e.locationInWindow.y - topHeight)
+        guard h.contains(p) else { return false }
+        panel = nil
+        guard Date().timeIntervalSince(lastForward) > 0.4 else { return true }
+        lastForward = Date()
+        let mouse = w.convertPoint(toScreen: e.locationInWindow)
+        let at = CGPoint(x: mouse.x, y: primary.frame.height - mouse.y)
+        fixBackdropOrder()
+        bringForward(inst, attempt: 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            for t in [CGEventType.leftMouseDown, .leftMouseUp] {
+                CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+        }
+        return true
+    }
+    @Published var advice: RamAdvice?
+
+    @Published var memUsedGB = 0.0
+    @Published var memTotalGB = 0.0
+    @Published var pressure = 1
+    @Published var servers: [ServerInfo] = []
+    @Published var autoClean: Bool = UserDefaults.standard.bool(forKey: "autoClean") {
+        didSet { UserDefaults.standard.set(autoClean, forKey: "autoClean") }
+    }
+
+    let store: Store
+    let gh = GitHub()
+    let topHeight: CGFloat = 72
+    let bottomHeight: CGFloat = 34
+    let inset: CGFloat = 6
+    weak var barWindow: NSWindow?
+
+    private var timer: Timer?
+    private var sysTimer: Timer?
+    private var usageTimer: Timer?
+    private var sysBusy = false
+    private var usageBusy = false
+    private var lastAuto = Date.distantPast
+    private let sysQueue = DispatchQueue(label: "plancia.system", qos: .utility)
+    private let usageQueue = DispatchQueue(label: "plancia.usage", qos: .utility)
+
+    // Tutte le chiamate Accessibilità passano da questa coda: il thread principale non aspetta mai le altre app.
+    // Una coda per app: un'app bloccata non ferma le altre, e i comandi alla stessa app restano in ordine.
+    private var axQueues: [pid_t: DispatchQueue] = [:]   // solo thread principale
+    private func axQueue(_ pid: pid_t) -> DispatchQueue {
+        if let q = axQueues[pid] { return q }
+        let q = DispatchQueue(label: "plancia.ax.\(pid)", qos: .userInteractive)
+        axQueues[pid] = q
+        return q
+    }
+    private let axLock = NSLock()
+    private var axLastTarget: [pid_t: CGRect] = [:]      // protetto da axLock
+    private var axAchieved: [pid_t: CGRect] = [:]        // protetto da axLock
+    private var tickCount = 0
+    private var docking = Set<pid_t>()                   // solo thread principale
+    private var observed: [pid_t: (AXObserver, AXUIElement)] = [:]
+    private var redockWork: DispatchWorkItem?
+    private var codexChecked = false
+    private var waiting: [Instance] = []                 // tab Codex in attesa di findMainCodex
+    private var lastSelect = Date.distantPast            // ultima scelta fatta da te
+    private var quitting = false
+    private var watchTimer: Timer?
+    private var watchBusy = false
+    private let watchQueue = DispatchQueue(label: "plancia.watch", qos: .utility)
+    private var adviceSnoozeUntil = Date.distantPast
+
+    static let homeOpened = Notification.Name("plancia.homeOpened")
+    static var base: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Hub", isDirectory: true)
+    }
+    private var baseDir: URL { Hub.base }
+
+    init() {
+        store = Store(dir: Hub.base)
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        accessibilityOK = AXIsProcessTrustedWithOptions(opts)
+        restore()
+
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        sysTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            self?.refreshSystem()
+        }
+        usageTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
+            self?.refreshUsage()
+        }
+        watchTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.refreshWatch()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.refreshSystem()
+            self?.refreshUsage()
+            self?.refreshWatch()
+        }
+        findMainCodex { [weak self] in
+            self?.adoptRunning()
+            self?.reopenSaved()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.undoAllDesktops()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refreshDesks() }
+        StallWatch.start()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.refreshDesks() }
+
+        // Quando chiudi Plancia (finestra o ⌘Q) si chiudono anche tutte le app aperte dentro.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.quitAll()
+        }
+
+        // Se attivi una finestra con ⌘Tab o con un clic, il tab giusto si seleziona da solo.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] n in
+            guard let self = self, !self.relocating,
+                  let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if let i = self.instances.first(where: { $0.app?.processIdentifier == app.processIdentifier }) {
+                if self.activeID != i.id {
+                    // Le attivazioni in ritardo non devono annullare il tab che hai appena scelto.
+                    if Date().timeIntervalSince(self.lastSelect) < 1.0 { return }
+                    // Un'app appena avviata in secondo piano non ruba il posto a quella che stai usando.
+                    if let t = i.launchedAt, Date().timeIntervalSince(t) < 10, !i.corrected {
+                        i.corrected = true
+                        self.select(self.activeID)
+                        return
+                    }
+                    self.activeID = i.id
+                    self.dock(i, force: true)
+                    self.fixBackdropOrder()
+                }
+                if i.unread {
+                    i.unread = false
+                    self.updateBadge()
+                }
+            }
+        }
+    }
+
+    // Chiede la chiusura di ogni app aperta da Plancia e aspetta fino a 3 secondi che si chiudano.
+    func quitAll() {
+        let running = instances.filter { !$0.wasOpen }.compactMap { $0.app }.filter { !$0.isTerminated }
+        let names = instances.filter { $0.app?.isTerminated == false }.map { $0.name }
+        UserDefaults.standard.set(names, forKey: "openOnQuit")
+        quitting = true
+        for a in running { a.terminate() }
+        let end = Date().addingTimeInterval(3)
+        while Date() < end && running.contains(where: { !$0.isTerminated }) {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+    }
+
+    // MARK: finestra di Plancia
+
+    // Plancia è UNA sola finestra a tutta area (barra alta, centro, barra bassa). La finestra reale di
+    // Codex, Claude o di un'altra app sta sopra il centro, agganciata con l'Accessibilità.
+    func configure(_ w: NSWindow) {
+        guard barWindow !== w else { return }
+        barWindow = w
+        w.styleMask.remove(.resizable)
+        w.isMovable = false
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        placeBars()
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+            NSApp.terminate(nil)
+        }
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in
+            self?.forwardClick(e) == true ? nil : e
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            if self?.panel != nil { self?.panel = nil }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.fixBackdropOrder()
+        }
+    }
+
+    func repairAccessibility() {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.giornozero.hub"
+        _ = runTool("/usr/bin/tccutil", ["reset", "Accessibility", bundleID], timeout: 8)
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        accessibilityOK = AXIsProcessTrustedWithOptions(opts)
+        if !accessibilityOK,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // Tiene la finestra di Plancia subito dietro la finestra reale attiva: il centro non la copre mai
+    // e le barre restano visibili perché la finestra reale non le tocca.
+    func fixBackdropOrder() {
+        let watch = Stopwatch("fixBackdropOrder"); defer { _ = watch }
+        if relocating { return }
+        guard let hubWindow = barWindow, let id = activeID,
+              let inst = instances.first(where: { $0.id == id }),
+              let app = inst.app, !app.isTerminated else {
+            if hole != nil { hole = nil }
+            return
+        }
+        let pid = app.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return }
+
+        var hubIndex: Int?
+        var realIndex: Int?
+        var realNumber = 0
+        var realBounds: CGRect?
+        var bestArea: CGFloat = 0
+        for (i, w) in list.enumerated() {
+            let num = (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            if num == hubWindow.windowNumber { hubIndex = i; continue }
+            guard ((w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0) == pid,
+                  ((w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0) == 0,
+                  let bounds = w[kCGWindowBounds as String] as? [String: Any],
+                  let r = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
+            let area = r.width * r.height
+            if area > bestArea { bestArea = area; realIndex = i; realNumber = num; realBounds = r }
+        }
+        updateHole(real: realBounds)
+        guard let ri = realIndex else { return }
+        if hubIndex == nil {
+            // La finestra scelta sta su un'altra scrivania: Plancia la raggiunge lì, senza insistere.
+            guard Date().timeIntervalSince(lastFollow) > 2 else { return }
+            lastFollow = Date()
+            hubWindow.orderOut(nil)
+            hubWindow.order(.below, relativeTo: realNumber)
+        } else if let hi = hubIndex, hi < ri, !showSearch {
+            hubWindow.order(.below, relativeTo: realNumber)
+        }
+    }
+
+    // Il centro di Plancia è trasparente esattamente dove c'è la finestra reale: che Plancia stia davanti
+    // o dietro non fa differenza, quindi niente lampeggi e i pannelli delle barre restano visibili.
+    private func updateHole(real: CGRect?) {
+        var next: CGRect?
+        if let r = real, let w = barWindow, let target = targetRect(), let primary = NSScreen.screens.first {
+            let cut = r.intersection(target)
+            if !cut.isNull, cut.width * cut.height > target.width * target.height * 0.5 {
+                let top = primary.frame.height - w.frame.maxY + topHeight
+                next = CGRect(x: cut.minX - w.frame.minX, y: cut.minY - top, width: cut.width, height: cut.height).insetBy(dx: 1, dy: 1)
+            }
+        }
+        if next != hole { hole = next }
+    }
+
+    // La finestra di Plancia occupa tutta l'area utile dello schermo in cui si trova.
+    func placeBars() {
+        guard let w = barWindow, let s = w.screen ?? NSScreen.main else { return }
+        let vf = s.visibleFrame
+        if w.frame != vf { w.setFrame(vf, display: true) }
+    }
+
+    // Porta Plancia sullo schermo successivo; le finestre reali la seguono da sole.
+    func moveToNextScreen() {
+        guard let w = barWindow else { return }
+        let screens = NSScreen.screens
+        guard screens.count > 1 else { return }
+        var cur = 0
+        if let s = w.screen, let i = screens.firstIndex(of: s) { cur = i }
+        let next = screens[(cur + 1) % screens.count]
+        w.setFrame(next.visibleFrame, display: true, animate: false)
+        dockAll(force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.fixBackdropOrder() }
+    }
+
+    // MARK: tutti i desktop
+
+    // Le versioni precedenti impostavano "Tutti i desktop" per Codex, Claude e le altre app: valeva anche
+    // fuori da Plancia. Qui si toglie quell'impostazione, una volta sola.
+    private func undoAllDesktops() {
+        var ids = Set([(Bundle.main.bundleIdentifier ?? "com.giornozero.hub").lowercased()])
+        var urls = [knownAppURL(.codex), knownAppURL(.claude)].compactMap { $0 }
+        urls += instances.compactMap { $0.appPath.map { URL(fileURLWithPath: $0) } }
+        for u in urls { if let id = Bundle(url: u)?.bundleIdentifier { ids.insert(id.lowercased()) } }
+
+        let domain = "com.apple.spaces" as CFString
+        let name = "app-bindings" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let map = CFPreferencesCopyAppValue(name, domain) as? [String: Any] ?? [:]
+        print("[scrivanie] impostazioni:", map)
+        let mine = map.keys.filter { ids.contains($0.lowercased()) && (map[$0] as? String) == "AllSpaces" }
+        let tries = UserDefaults.standard.integer(forKey: "undoTries")
+        if !mine.isEmpty && tries < 3 {
+            UserDefaults.standard.set(tries + 1, forKey: "undoTries")
+            var clean = map
+            for k in mine { clean[k] = nil }
+            CFPreferencesSetAppValue(name, clean as CFDictionary, domain)
+            print("[scrivanie] scritto:", CFPreferencesAppSynchronize(domain))
+            DispatchQueue.global(qos: .utility).async { _ = runTool("/usr/bin/killall", ["Dock"], timeout: 5) }
+        }
+        for t in [4.0, 9.0, 20.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in self?.unstick() }
+        }
+    }
+
+    // MARK: app installate
+
+    func knownAppURL(_ kind: Kind) -> URL? {
+        if let p = UserDefaults.standard.string(forKey: "appPath.\(kind.rawValue)"),
+           FileManager.default.fileExists(atPath: p) {
+            return URL(fileURLWithPath: p)
+        }
+        if FileManager.default.fileExists(atPath: kind.defaultPath) {
+            return URL(fileURLWithPath: kind.defaultPath)
+        }
+        return nil
+    }
+
+    func appURL(_ kind: Kind) -> URL? {
+        knownAppURL(kind) ?? chooseApp(kind)
+    }
+
+    @discardableResult
+    func chooseApp(_ kind: Kind) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Scegli l'app \(kind.title)"
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        UserDefaults.standard.set(url.path, forKey: "appPath.\(kind.rawValue)")
+        return url
+    }
+
+    // MARK: salvataggio dei tab
+
+    private func persist() {
+        let arr = instances.map { i -> [String: String] in
+            ["kind": i.kind.rawValue, "name": i.name, "label": i.label, "email": i.accountEmail ?? "",
+             "title": i.title, "appPath": i.appPath ?? ""]
+        }
+        UserDefaults.standard.set(arr, forKey: "instances")
+    }
+
+    private func restore() {
+        if let arr = UserDefaults.standard.array(forKey: "instances") as? [[String: String]] {
+            for d in arr {
+                guard let kind = Kind(rawValue: d["kind"] ?? ""), let name = d["name"] else { continue }
+                let dir = baseDir.appendingPathComponent(name, isDirectory: true)
+                let email = d["email"] ?? ""
+                let path = d["appPath"] ?? ""
+                instances.append(Instance(kind: kind, name: name, dataDir: dir, label: d["label"] ?? "",
+                                          email: email.isEmpty ? nil : email,
+                                          title: d["title"], appPath: path.isEmpty ? nil : path))
+            }
+        }
+        discoverProfiles()
+    }
+
+    // Ritrova i profili già presenti su disco (codex-1, claude-1…) che non hanno un tab.
+    private func discoverProfiles() {
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: baseDir.path) else { return }
+        let removed = Set(UserDefaults.standard.stringArray(forKey: "removedProfiles") ?? [])
+        var found: [(Kind, String, String)] = []
+        for name in items {
+            var isDir: ObjCBool = false
+            let path = baseDir.appendingPathComponent(name).path
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+            if removed.contains(name) || instances.contains(where: { $0.name == name }) { continue }
+            let low = name.lowercased()
+            var kind: Kind?
+            if low.hasPrefix("codex") { kind = .codex }
+            else if low.hasPrefix("claude") { kind = .claude }
+            else if FileManager.default.fileExists(atPath: path + "/codex-home") { kind = .codex }
+            guard let k = kind else { continue }
+            found.append((k, name, low))
+        }
+        found.sort { a, b in
+            let ka = a.0 == .codex ? 0 : 1
+            let kb = b.0 == .codex ? 0 : 1
+            return ka != kb ? ka < kb : a.2 < b.2
+        }
+        for (kind, name, _) in found {
+            instances.append(Instance(kind: kind, name: name,
+                                      dataDir: baseDir.appendingPathComponent(name, isDirectory: true)))
+        }
+        if !found.isEmpty { persist() }
+    }
+
+    private func markRemoved(_ name: String, _ removed: Bool) {
+        var set = Set(UserDefaults.standard.stringArray(forKey: "removedProfiles") ?? [])
+        if removed { set.insert(name) } else { set.remove(name) }
+        UserDefaults.standard.set(Array(set), forKey: "removedProfiles")
+    }
+
+    private func askLabel(_ title: String, current: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = "Scrivi l'email dell'account, così lo riconosci nel tab. Per Codex puoi lasciare vuoto: la leggo da solo."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = current
+        field.placeholderString = "nome@dominio.it"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Annulla")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+            ? field.stringValue.trimmingCharacters(in: .whitespaces) : nil
+    }
+
+    private func confirm(_ title: String, _ text: String, button: String = "Chiudi") -> Bool {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: button)
+        a.addButton(withTitle: "Annulla")
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertFirstButtonReturn
+    }
+
+    // MARK: aggiungi / apri / iberna / rimuovi
+
+    func add(_ kind: Kind) {
+        guard kind != .app, appURL(kind) != nil else { return }
+        guard let label = askLabel("Nuovo profilo \(kind.title)", current: "") else { return }
+
+        var n = 1
+        while instances.contains(where: { $0.kind == kind && $0.name == "\(kind.rawValue)-\(n)" }) { n += 1 }
+        let name = "\(kind.rawValue)-\(n)"
+        let dir = baseDir.appendingPathComponent(name, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        markRemoved(name, false)
+
+        let inst = Instance(kind: kind, name: name, dataDir: dir, label: label)
+        instances.append(inst)
+        persist()
+        select(inst.id)
+    }
+
+    // Aggiunge una qualunque app (Warp, Terminale, Docker…): ha il suo tab come Codex e Claude.
+    func addApp() {
+        let panel = NSOpenPanel()
+        panel.title = "Scegli l'app da aggiungere"
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        if let existing = instances.first(where: { $0.appPath == url.path }) {
+            select(existing.id)
+            return
+        }
+        let title = url.deletingPathExtension().lastPathComponent
+        let slug = String(title.lowercased().filter { $0.isLetter || $0.isNumber })
+        var name = "app-" + slug
+        var n = 2
+        while instances.contains(where: { $0.name == name }) { name = "app-\(slug)-\(n)"; n += 1 }
+        let inst = Instance(kind: .app, name: name, dataDir: baseDir.appendingPathComponent(name, isDirectory: true),
+                            title: title, appPath: url.path)
+        instances.append(inst)
+        persist()
+        select(inst.id)
+    }
+
+    func rename(_ inst: Instance) {
+        guard inst.kind != .app,
+              let label = askLabel("Email del profilo \(inst.name)", current: inst.label) else { return }
+        inst.label = label
+        persist()
+    }
+
+    func move(_ id: UUID, before target: UUID) {
+        guard id != target, let from = instances.firstIndex(where: { $0.id == id }) else { return }
+        let item = instances.remove(at: from)
+        let to = instances.firstIndex(where: { $0.id == target }) ?? instances.count
+        instances.insert(item, at: to)
+        persist()
+    }
+
+    func selectIndex(_ n: Int) {
+        if n == 0 { select(nil); return }
+        if n - 1 < instances.count { select(instances[n - 1].id) }
+    }
+
+    private func launch(_ inst: Instance) {
+        guard inst.app == nil, inst.status != "avvio…" else { return }
+        if inst.kind == .codex && !codexChecked {
+            if !waiting.contains(where: { $0 === inst }) { waiting.append(inst) }
+            return
+        }
+        var target: URL?
+        if inst.kind == .app {
+            target = inst.appPath.map { URL(fileURLWithPath: $0) }
+        } else {
+            target = appURL(inst.kind)
+        }
+        guard let url = target else { return }
+
+        // Un'app generica già aperta non si rilancia: la si prende com'è.
+        if inst.kind == .app, let bid = Bundle(url: url)?.bundleIdentifier,
+           let running = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+            inst.app = running
+            inst.status = "avvio…"
+            persistOpen()
+            if activeID == inst.id { select(inst.id) }
+            return
+        }
+
+        inst.status = "avvio…"
+        inst.dockNote = ""
+        if inst.kind == .app {
+            open(inst, at: url)
+            return
+        }
+        // Se il profilo è già aperto (Plancia riavviata o chiusa male) si riprende quella finestra:
+        // una seconda copia sugli stessi dati si chiuderebbe da sola.
+        let dir = inst.dataDir
+        let main = usesMainApp(inst)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let rows = readProcesses()
+            let copy = runningPID(dataDir: dir, in: rows)
+            let pid = main ? mainPID(appURL: url, in: rows) : copy
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if main, let c = copy { NSRunningApplication(processIdentifier: c)?.terminate() }
+                if let pid = pid, self.adopt(inst, pid: pid) {
+                    inst.wasOpen = main
+                    return
+                }
+                self.open(inst, at: url)
+            }
+        }
+    }
+
+    // Un tab per tipo può essere l'app che usi tutti i giorni, con le sue chat e impostazioni. Gli altri
+    // hanno un profilo separato. Claude: il primo tab. Codex: il tab con lo stesso account dell'app normale.
+    private func mainKey(_ kind: Kind) -> String { kind == .claude ? "mainClaude" : "mainCodex" }
+
+    func usesMainApp(_ inst: Instance) -> Bool {
+        guard inst.kind != .app else { return false }
+        let key = mainKey(inst.kind)
+        if let n = UserDefaults.standard.string(forKey: key), n == "-" || instances.contains(where: { $0.name == n }) {
+            return n == inst.name
+        }
+        guard inst.kind == .claude else { return false }
+        let first = instances.first(where: { $0.kind == .claude })?.name ?? inst.name
+        UserDefaults.standard.set(first, forKey: key)
+        return first == inst.name
+    }
+
+    // Cambia a mano quale tab è l'app di tutti i giorni. I dati di entrambi i profili restano su disco.
+    func setMainApp(_ inst: Instance, _ on: Bool) {
+        let text = "La finestra di \(inst.title) si chiude e si riapre. Nessuna chat viene cancellata."
+        guard confirm(on ? "Usare qui l'app di tutti i giorni?" : "Usare un profilo separato?", text, button: "Cambia") else { return }
+        // Le finestre aperte cambiano profilo solo riaprendole; l'app normale invece resta aperta.
+        let old = instances.first(where: { $0.kind == inst.kind && usesMainApp($0) })
+        if let o = old { o.app = nil; o.status = "ibernato" }
+        if inst !== old { hibernate(inst) }
+        UserDefaults.standard.set(on ? inst.name : "-", forKey: mainKey(inst.kind))
+        persistOpen()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.select(inst.id)
+            self?.refreshUsage()
+        }
+    }
+
+    func codexHome(_ inst: Instance) -> String {
+        usesMainApp(inst) ? NSHomeDirectory() + "/.codex" : inst.dataDir.appendingPathComponent("codex-home").path
+    }
+
+    // Prima di aprire qualsiasi Codex guarda con quale account è collegata l'app normale: se è lo stesso
+    // di un tab, quel tab è l'app normale. I tab scelti nel frattempo aspettano la risposta.
+    private func findMainCodex(then done: @escaping () -> Void) {
+        let finish: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.codexChecked = true
+            done()
+            let list = self.waiting
+            self.waiting = []
+            for i in list { self.launch(i) }
+        }
+        let tabs = instances.filter { $0.kind == .codex }
+        let saved = UserDefaults.standard.string(forKey: mainKey(.codex))
+        let home = NSHomeDirectory() + "/.codex"
+        let known = saved == "-" || instances.contains(where: { $0.name == saved })
+        guard !tabs.isEmpty, !known, FileManager.default.fileExists(atPath: home) else { finish(); return }
+        let app = knownAppURL(.codex)
+        usageQueue.async { [weak self] in
+            let bin = CodexUsage.findBinary(appURL: app)
+            let email = bin.flatMap { CodexUsage.fetch(bin: $0, home: home).0?.email }?.lowercased()
+            DispatchQueue.main.async {
+                if let self = self, let e = email, !e.isEmpty,
+                   let i = tabs.first(where: { $0.accountEmail?.lowercased() == e || $0.label.lowercased() == e }) {
+                    UserDefaults.standard.set(i.name, forKey: self.mainKey(.codex))
+                }
+                finish()
+            }
+        }
+    }
+
+    @discardableResult
+    private func adopt(_ inst: Instance, pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+        inst.app = app
+        inst.status = "avvio…"
+        persistOpen()
+        if activeID == inst.id { select(inst.id) }
+        return true
+    }
+
+    // All'avvio di Plancia riaggancia subito i profili rimasti aperti.
+    private func adoptRunning() {
+        let list = instances.filter { $0.kind != .app && !usesMainApp($0) }
+        guard !list.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let rows = readProcesses()
+            let found = list.compactMap { i in runningPID(dataDir: i.dataDir, in: rows).map { (i, $0) } }
+            DispatchQueue.main.async {
+                for (i, pid) in found where i.app == nil { self?.adopt(i, pid: pid) }
+            }
+        }
+    }
+
+    private func open(_ inst: Instance, at url: URL) {
+        try? FileManager.default.createDirectory(at: inst.dataDir, withIntermediateDirectories: true)
+        inst.launchedAt = Date()
+        inst.wasOpen = false
+        inst.corrected = false
+
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = (activeID == inst.id)
+        if inst.kind != .app {
+            cfg.createsNewApplicationInstance = true
+            if !usesMainApp(inst) { cfg.arguments = ["--user-data-dir=\(inst.dataDir.appendingPathComponent("electron").path)"] }
+            // HUB_PROFILE viene ereditata dai processi figli: serve a riconoscere i server di questo profilo.
+            var env = ["HUB_PROFILE": inst.name]
+            if inst.kind == .codex && !usesMainApp(inst) {
+                env["CODEX_HOME"] = codexHome(inst)
+            }
+            cfg.environment = env
+        }
+
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let app = app {
+                    inst.app = app
+                    self.persistOpen()
+                    if self.activeID == inst.id { self.select(inst.id) }
+                    if inst.kind == .codex {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { self.refreshUsage() }
+                    }
+                } else {
+                    inst.status = "errore"
+                    inst.dockNote = error?.localizedDescription ?? "Avvio non riuscito"
+                    print("Avvio fallito:", error?.localizedDescription ?? "?")
+                }
+            }
+        }
+    }
+
+    // Chiude l'app ma lascia il tab (e il login) dov'è.
+    func hibernate(_ inst: Instance) {
+        inst.app?.terminate()
+        inst.app = nil
+        inst.status = "ibernato"
+        persistOpen()
+    }
+
+    func shift(_ id: UUID, by steps: Int) {
+        guard steps != 0, let i = instances.firstIndex(where: { $0.id == id }) else { return }
+        let j = min(max(i + steps, 0), instances.count - 1)
+        guard j != i else { return }
+        let item = instances.remove(at: i)
+        instances.insert(item, at: j)
+        persist()
+    }
+
+    // La × è vicina al nome: un clic sbagliato non deve chiudere l'app.
+    func askRemove(_ inst: Instance) {
+        guard let app = inst.app, !app.isTerminated else { remove(inst); return }
+        let text = "L'app si chiude e il tab sparisce." + (inst.kind == .app ? "" : " Il login resta salvato.")
+        if confirm("Chiudere \(inst.title) \(inst.kind == .app ? "" : inst.displayName)?", text, button: "Chiudi") { remove(inst) }
+    }
+
+    // Toglie il tab e chiude l'app, qualunque sia. I dati di login restano su disco.
+    func remove(_ inst: Instance) {
+        inst.app?.terminate()
+        instances.removeAll { $0.id == inst.id }
+        markRemoved(inst.name, true)
+        persist()
+        persistOpen()
+        if activeID == inst.id { select(nil) }
+    }
+
+    // Cambio tab: nessuna finestra viene nascosta. Tutte le finestre stanno già nello stesso rettangolo,
+    // basta portare davanti quella scelta. Per "La mia" basta portare davanti Plancia.
+    func select(_ id: UUID?) {
+        let watch = Stopwatch("select"); defer { _ = watch }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let changed = activeID != id
+        if id == nil {
+            // Prima la finestra davanti, poi il resto: la risposta al clic è immediata.
+            if changed { activeID = id }
+            barWindow?.orderFrontRegardless()
+        } else {
+            if changed { activeID = id }
+            if barWindow?.firstResponder is NSTextView { barWindow?.makeFirstResponder(nil) }
+        }
+        lastSelect = Date()
+        guard let id = id, let inst = instances.first(where: { $0.id == id }) else {
+            if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+            barWindow?.makeKey()
+            if changed {
+                CATransaction.setCompletionBlock {
+                    print("[scrivania] aperta in", Int((CFAbsoluteTimeGetCurrent() - t0) * 1000), "ms")
+                }
+                NotificationCenter.default.post(name: Hub.homeOpened, object: nil)
+            }
+            return
+        }
+        if inst.unread {
+            inst.unread = false
+            updateBadge()
+        }
+        if inst.app == nil || inst.app?.isTerminated == true {
+            inst.app = nil
+            hole = nil
+            launch(inst)
+            return
+        }
+        fixBackdropOrder()
+        dock(inst, force: true)
+        bringForward(inst, attempt: 0)
+    }
+
+    // Porta davanti la finestra reale. Passa dall'Accessibilità perché macOS può ignorare
+    // la semplice richiesta di attivazione; poi controlla e, se serve, riprova.
+    private func bringForward(_ inst: Instance, attempt: Int) {
+        guard let app = inst.app, !app.isTerminated else { return }
+        let pid = app.processIdentifier
+        do { let w = Stopwatch("activate"); defer { _ = w }
+            if app.isHidden { app.unhide() }
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
+        if accessibilityOK {
+            axQueue(pid).async {
+                let ax = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(ax, 1.0)
+                if let win = Hub.mainWindow(ax) {
+                    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                }
+                AXUIElementSetAttributeValue(ax, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self, self.activeID == inst.id else { return }
+            self.fixBackdropOrder()
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            // Riprova solo se davanti c'è ancora Plancia o un altro suo tab, non se sei passato altrove.
+            let ours = front == ProcessInfo.processInfo.processIdentifier
+                || self.instances.contains(where: { $0.app?.processIdentifier == front })
+            if front != pid && ours && attempt < 3 { self.bringForward(inst, attempt: attempt + 1) }
+        }
+    }
+
+    // MARK: Accessibilità: aggancio delle finestre
+
+    static func mainWindow(_ ax: AXUIElement) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &ref) == .success,
+              let wins = ref as? [AXUIElement], !wins.isEmpty else { return nil }
+        for w in wins {
+            var sub: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w, kAXSubroleAttribute as CFString, &sub) == .success,
+               (sub as? String) == "AXStandardWindow" {
+                return w
+            }
+        }
+        return wins.first
+    }
+
+    static func frameOf(_ win: AXUIElement) -> CGRect? {
+        var pv: CFTypeRef?
+        var sv: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &pv) == .success,
+              AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sv) == .success,
+              let p = pv, let s = sv else { return nil }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        AXValueGetValue(p as! AXValue, .cgPoint, &pt)
+        AXValueGetValue(s as! AXValue, .cgSize, &sz)
+        return CGRect(origin: pt, size: sz)
+    }
+
+    static func near(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) < 2 && abs(a.minY - b.minY) < 2 && abs(a.width - b.width) < 2 && abs(a.height - b.height) < 2
+    }
+
+    // Rettangolo in coordinate Accessibilità (origine in alto a sinistra dello schermo principale).
+    private func targetRect() -> CGRect? {
+        guard let w = barWindow, let s = w.screen ?? NSScreen.main, let primary = NSScreen.screens.first else { return nil }
+        let vf = s.visibleFrame
+        let topEdge = vf.maxY - topHeight
+        let height = topEdge - (vf.minY + bottomHeight)
+        guard height > 100 else { return nil }
+        return CGRect(x: vf.minX + inset, y: primary.frame.height - topEdge,
+                      width: vf.width - 2 * inset, height: height - inset)
+    }
+
+    func dockAll(force: Bool = false) {
+        for i in instances { dock(i, force: force) }
+    }
+
+    // Mette la finestra reale nel rettangolo centrale. Il lavoro vero gira fuori dal thread principale.
+    func dock(_ inst: Instance, force: Bool = false) {
+        if relocating { return }
+        guard accessibilityOK, let app = inst.app, !app.isTerminated, let r = targetRect() else { return }
+        let pid = app.processIdentifier
+        if docking.contains(pid) && !force { return }
+        docking.insert(pid)
+
+        axQueue(pid).async { [weak self] in
+            guard let self = self else { return }
+            let ax = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(ax, 1.0)
+            var note = ""
+            var probe: CFTypeRef?
+            let perr = AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &probe)
+            if perr == .success {
+                let n = (probe as? [AXUIElement])?.count ?? 0
+                note = n == 0 ? "Accessibilità: l'app non espone finestre (pid \(pid))" : ""
+            } else if perr == .cannotComplete {
+                note = "Accessibilità: l'app non risponde (pid \(pid))"
+            } else {
+                note = "Accessibilità: errore \(perr.rawValue) (pid \(pid))"
+            }
+            var found = false
+            if let win = Hub.mainWindow(ax) {
+                found = true
+                var skip = false
+                self.axLock.lock()
+                let last = self.axLastTarget[pid]
+                let ach = self.axAchieved[pid]
+                self.axLock.unlock()
+                if !force, let cur = Hub.frameOf(win), let last = last, last == r,
+                   let ach = ach, Hub.near(cur, ach) {
+                    skip = true
+                }
+                if !skip {
+                    var full: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &full) == .success, (full as? Bool) == true {
+                        AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
+                    }
+                    var pos = r.origin
+                    var size = r.size
+                    if let p = AXValueCreate(.cgPoint, &pos) { AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, p) }
+                    if let s = AXValueCreate(.cgSize, &size) { AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, s) }
+                    if let p = AXValueCreate(.cgPoint, &pos) { AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, p) }
+                    let after = Hub.frameOf(win)
+                    self.axLock.lock()
+                    self.axLastTarget[pid] = r
+                    if let after = after { self.axAchieved[pid] = after }
+                    self.axLock.unlock()
+                }
+                DispatchQueue.main.async { self.watch(pid: pid, window: win) }
+            }
+            DispatchQueue.main.async {
+                self.docking.remove(pid)
+                let shown = found ? "" : note
+                if inst.dockNote != shown { inst.dockNote = shown }
+                if found && inst.status == "avvio…" {
+                    inst.status = "attivo"
+                    if self.activeID == inst.id { self.select(inst.id) }
+                }
+            }
+        }
+    }
+
+    // Se qualcuno sposta o ridimensiona la finestra reale, Plancia la riporta a posto (effetto calamita).
+    private func watch(pid: pid_t, window win: AXUIElement) {
+        if let old = observed[pid], CFEqual(old.1, win) { return }
+        if let old = observed[pid] {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old.0), .commonModes)
+            observed[pid] = nil
+        }
+        var obs: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon = refcon else { return }
+            Unmanaged<Hub>.fromOpaque(refcon).takeUnretainedValue().scheduleRedock()
+        }
+        guard AXObserverCreate(pid, callback, &obs) == .success, let o = obs else { return }
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        AXObserverAddNotification(o, win, kAXMovedNotification as CFString, me)
+        AXObserverAddNotification(o, win, kAXResizedNotification as CFString, me)
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .commonModes)
+        observed[pid] = (o, win)
+    }
+
+    fileprivate func scheduleRedock() {
+        redockWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.dockAll() }
+        redockWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func tick() {
+        let watch = Stopwatch("tick"); defer { _ = watch }
+        if relocating { return }
+        let trusted = AXIsProcessTrusted()
+        if trusted != accessibilityOK { accessibilityOK = trusted }
+        let n = NSScreen.screens.count
+        if n != screenCount { screenCount = n }
+        placeBars()
+
+        for i in instances {
+            if let app = i.app, app.isTerminated {
+                i.app = nil
+                i.status = "ibernato"
+                if let t = i.launchedAt, Date().timeIntervalSince(t) < 10 {
+                    i.dockNote = "L'app si è chiusa subito dopo l'avvio."
+                }
+                persistOpen()
+            }
+        }
+        let alive = Set(instances.compactMap { $0.app?.processIdentifier })
+        for pid in Array(observed.keys) where !alive.contains(pid) {
+            if let old = observed[pid] {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old.0), .commonModes)
+            }
+            observed[pid] = nil
+        }
+        for pid in Array(axQueues.keys) where !alive.contains(pid) { axQueues[pid] = nil }
+        // Solo la finestra attiva (e quelle in avvio) ogni mezzo secondo; le altre ogni 3 secondi.
+        tickCount &+= 1
+        for i in instances where i.id == activeID || i.status == "avvio…" || tickCount % 6 == 0 {
+            dock(i)
+        }
+        if activeID != nil || tickCount % 4 == 0 { fixBackdropOrder() }
+    }
+
+    // MARK: RAM e server
+
+    func refreshSystem() {
+        if sysBusy { return }
+        sysBusy = true
+        var roots: [(UUID, Int32)] = []
+        for i in instances {
+            if let a = i.app, !a.isTerminated { roots.append((i.id, a.processIdentifier)) }
+        }
+        let names = Dictionary(instances.map { ($0.name, $0.id) }, uniquingKeysWith: { a, _ in a })
+        let order = instances.map { $0.id }
+        sysQueue.async { [weak self] in
+            let snap = SystemSnapshot.collect(roots: roots, names: names, order: order)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.sysBusy = false
+                self.apply(snap)
+            }
+        }
+    }
+
+    private func apply(_ s: SystemSnapshot) {
+        let watch = Stopwatch("apply"); defer { _ = watch }
+        // Assegna solo ciò che è cambiato: ogni assegnazione a un @Published ridisegna le barre.
+        if abs(memUsedGB - s.usedGB) > 0.05 { memUsedGB = s.usedGB }
+        if memTotalGB != s.totalGB { memTotalGB = s.totalGB }
+        if pressure != s.pressure { pressure = s.pressure }
+        for i in instances {
+            let ram = s.ramByInstance[i.id] ?? 0
+            if i.ramMB != ram { i.ramMB = ram }
+            let n = s.servers.filter { $0.ownerID == i.id }.count
+            if i.serverCount != n { i.serverCount = n }
+        }
+        let sig: (ServerInfo) -> String = { "\($0.pid)-\(Int($0.rssMB / 10))-\($0.reason?.text ?? "")" }
+        if servers.map(sig) != s.servers.map(sig) { servers = s.servers }
+        autoCleanIfNeeded()
+        updateAdvice()
+    }
+
+    // Chiude un server e i suoi processi figli. Se non si ferma con le buone, dopo 3 secondi lo forza.
+    private func stopServers(_ list: [ServerInfo]) {
+        let pids = list.flatMap { $0.tree }
+        for p in pids { Darwin.kill(p, SIGTERM) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+            for p in pids where Darwin.kill(p, 0) == 0 { Darwin.kill(p, SIGKILL) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refreshSystem() }
+    }
+
+    func closeServers(_ list: [ServerInfo], ask: Bool) {
+        guard !list.isEmpty else { return }
+        if ask {
+            var lines = list.prefix(12).map { describe($0) }.joined(separator: "\n")
+            if list.count > 12 { lines += "\n…e altri \(list.count - 12)" }
+            guard confirm("Chiudere \(list.count) server?", lines) else { return }
+        }
+        stopServers(list)
+    }
+
+    private func describe(_ s: ServerInfo) -> String {
+        let ports = s.ports.map { String($0) }.joined(separator: ",")
+        var line = "• :\(ports)  \(s.command) — \(s.project)"
+        if let r = s.reason { line += "  (\(r.text))" }
+        return line
+    }
+
+    var suggested: [ServerInfo] { servers.filter { $0.reason != nil } }
+
+    // Opzionale: con la RAM sotto pressione chiude da solo solo gli orfani e i duplicati senza connessioni.
+    private func autoCleanIfNeeded() {
+        guard autoClean, pressure >= 2, Date().timeIntervalSince(lastAuto) > 60 else { return }
+        let victims = servers.filter { $0.clients == 0 && ($0.reason == .orphan || $0.reason == .duplicate) }
+        guard !victims.isEmpty else { return }
+        lastAuto = Date()
+        stopServers(victims)
+    }
+
+    // MARK: tab aperti, pallini, consigli, compiti
+
+    private func persistOpen() {
+        if quitting { return }
+        let names = instances.filter { $0.app?.isTerminated == false }.map { $0.name }
+        UserDefaults.standard.set(names, forKey: "openOnQuit")
+    }
+
+    // All'avvio riapre, uno alla volta e senza rubare il fuoco, i tab che erano accesi quando hai chiuso.
+    private func reopenSaved() {
+        guard let names = UserDefaults.standard.stringArray(forKey: "openOnQuit"), !names.isEmpty else { return }
+        var k = 0
+        for n in names {
+            guard let inst = instances.first(where: { $0.name == n }) else { continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0 + Double(k) * 2.5) { [weak self] in
+                self?.launch(inst)
+            }
+            k += 1
+        }
+    }
+
+    func updateBadge() {
+        let n = instances.filter { $0.unread }.count
+        NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil
+    }
+
+    func refreshWatch() {
+        if watchBusy { return }
+        var items: [(Instance, String)] = []
+        for i in instances where i.kind == .codex {
+            items.append((i, codexHome(i)))
+        }
+        guard !items.isEmpty else { return }
+        watchBusy = true
+        watchQueue.async { [weak self] in
+            var results: [(Instance, CodexWatch.State?)] = []
+            for (inst, home) in items { results.append((inst, CodexWatch.check(home: home))) }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.watchBusy = false
+                for (inst, st) in results {
+                    guard let st = st else { continue }
+                    if inst.busy != st.busy { inst.busy = st.busy }
+                    if let done = st.lastDone {
+                        let previous = inst.lastDone ?? Date.distantPast
+                        if inst.watchReady && done > previous {
+                            let watching = (self.activeID == inst.id) && (NSApp.isActive || inst.app?.isActive == true)
+                            if !watching {
+                                inst.unread = true
+                                NSSound(named: NSSound.Name("Glass"))?.play()
+                            }
+                        }
+                        if done > previous { inst.lastDone = done }
+                    }
+                    inst.watchReady = true
+                }
+                self.updateBadge()
+            }
+        }
+    }
+
+    private func updateAdvice() {
+        let high = pressure >= 2 || (memTotalGB > 0 && memUsedGB / memTotalGB > 0.92)
+        guard high, Date() > adviceSnoozeUntil else {
+            advice = nil
+            return
+        }
+        let cands = instances.filter { $0.app != nil && !$0.busy && $0.id != activeID && $0.ramMB > 400 }
+        guard let top = cands.max(by: { $0.ramMB < $1.ramMB }) else {
+            advice = nil
+            return
+        }
+        let who = top.kind == .app ? top.title : top.title + " " + top.displayName
+        advice = RamAdvice(id: top.id, text: "RAM alta · pausa " + who + " (" + fmtMB(top.ramMB) + ")")
+    }
+
+    func applyAdvice() {
+        guard let a = advice, let inst = instances.first(where: { $0.id == a.id }) else { return }
+        let text = "Chiudo l'app e libero circa " + fmtMB(inst.ramMB) + ". Il tab e il login restano: la riapri con un clic."
+        if confirm("Mettere in pausa " + inst.title + "?", text, button: "Metti in pausa") { hibernate(inst) }
+        advice = nil
+    }
+
+    func snoozeAdvice() {
+        adviceSnoozeUntil = Date().addingTimeInterval(600)
+        advice = nil
+    }
+
+    func openSearch() {
+        // Il centro è coperto dalla finestra reale: per far vedere la ricerca si passa da "La mia".
+        if activeID != nil { select(nil) }
+        showSearch = true
+    }
+
+    fileprivate func info(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+    }
+
+    func showResult(_ t: TaskItem) {
+        guard let r = t.result else { return }
+        info("Risultato: " + t.title, r)
+    }
+
+    private func pickCodex() -> Instance? {
+        let list = instances.filter { $0.kind == .codex }
+        return list.max(by: { ($0.usage?.primary?.remaining ?? -1) < ($1.usage?.primary?.remaining ?? -1) })
+    }
+
+    // Passa il compito a Codex: lavora nella cartella del progetto e, a fine lavoro, la card va in "Fatto".
+    // La cartella si ricava da dove Codex e Claude hanno già lavorato e, per le card GitHub, dal repo.
+    func runTask(_ t: TaskItem) {
+        if store.running.contains(t.id) || lookingFor != nil { return }
+        guard pickCodex() != nil else {
+            info("Serve un profilo Codex", "Aggiungi un profilo Codex con il + in alto.")
+            return
+        }
+        lookingFor = t.id
+        var homes = Set(instances.filter { $0.kind == .codex }.map { codexHome($0) })
+        homes.insert(NSHomeDirectory() + "/.codex")
+        let proj = store.data.projects.first(where: { $0.id == t.projectID })
+        let repo = t.ghKey?.split(separator: "#").first.map(String.init)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let t0 = Date()
+            let list = WorkFolders.rank(WorkFolders.collect(homes: Array(homes)), project: proj?.name, repo: repo, saved: proj?.path)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.lookingFor = nil
+                print("[cartelle]", list.count, "in", Int(Date().timeIntervalSince(t0) * 1000), "ms · prime:", list.prefix(4).map { $0.path })
+                self.askAndRun(t, project: proj, folders: list, repo: repo)
+            }
+        }
+    }
+
+    private func askAndRun(_ t: TaskItem, project: Project?, folders: [WorkFolder], repo: String?) {
+        guard let target = pickCodex() else { return }
+        let a = NSAlert()
+        a.messageText = "Far lavorare Codex su questo compito?"
+        a.informativeText = "«" + t.title + "»\n\nCodex lavora da solo nella cartella scelta e può modificare i file solo lì. Usa il limite di "
+            + target.displayName + ". A fine lavoro la card passa in Fatto, con il riassunto."
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 26), pullsDown: false)
+        for f in folders.prefix(14) {
+            popup.addItem(withTitle: "")
+            popup.lastItem?.title = f.name + "  —  " + (f.path as NSString).abbreviatingWithTildeInPath
+            popup.lastItem?.representedObject = f.path
+        }
+        if !folders.isEmpty { popup.menu?.addItem(.separator()) }
+        popup.addItem(withTitle: "Altra cartella…")
+        a.accessoryView = popup
+        a.addButton(withTitle: "Avvia")
+        a.addButton(withTitle: "Annulla")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+
+        var chosen = popup.selectedItem?.representedObject as? String
+        if chosen == nil {
+            let panel = NSOpenPanel()
+            panel.title = "In quale cartella deve lavorare Codex?"
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            guard panel.runModal() == .OK, let u = panel.url else { return }
+            chosen = u.path
+        }
+        guard let path = chosen else { return }
+        // Per le card GitHub la cartella la dice il repo; per le altre si ricorda l'ultima scelta del progetto.
+        if repo == nil, let p = project, p.path != path { store.setPath(p, path) }
+
+        let home = codexHome(target)
+        let appURL = knownAppURL(.codex)
+        var prompt = "Compito: " + t.title
+        if let k = t.ghKey { prompt += "\nRiferimento GitHub: " + k + (t.url.map { " " + $0 } ?? "") }
+        if let p = project { prompt += "\nProgetto: " + p.name }
+        prompt += "\nLavora nella cartella corrente. Quando hai finito, riassumi in poche righe cosa hai fatto e cosa resta."
+        let tid = t.id
+        store.running.insert(tid)
+        store.setState(tid, .doing)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let bin = CodexUsage.findBinary(appURL: appURL)
+            let res = bin.flatMap { CodexUsage.run(bin: $0, home: home, cwd: path, prompt: prompt) }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.store.running.remove(tid)
+                if let r = res, !r.isEmpty {
+                    if let i = self.store.data.tasks.firstIndex(where: { $0.id == tid }) {
+                        self.store.data.tasks[i].result = r
+                    }
+                    self.store.setState(tid, .done)
+                } else {
+                    self.store.setState(tid, .todo)
+                    self.info("Codex non ha completato il compito", "«" + t.title + "» è tornato in Da fare. Controlla nella cartella se ha lasciato modifiche a metà.")
+                }
+            }
+        }
+    }
+
+    // MARK: uso dei modelli e diario
+
+    func refreshUsage() {
+        if usageBusy { return }
+        let codex = instances.filter { $0.kind == .codex }
+        guard !codex.isEmpty else { return }
+        usageBusy = true
+        let app = knownAppURL(.codex)
+        let items = codex.map { ($0, codexHome($0)) }
+        usageQueue.async { [weak self] in
+            let bin = CodexUsage.findBinary(appURL: app)
+            for (inst, home) in items {
+                let result: (UsageInfo?, String?) = bin.map { CodexUsage.fetch(bin: $0, home: home) }
+                    ?? (nil, "binario codex non trovato")
+                DispatchQueue.main.async {
+                    if let info = result.0 {
+                        inst.usage = info
+                        if let e = info.email, !e.isEmpty, inst.accountEmail != e {
+                            inst.accountEmail = e
+                            self?.persist()
+                        }
+                    }
+                    inst.usageNote = result.1
+                }
+            }
+            DispatchQueue.main.async { self?.usageBusy = false }
+        }
+    }
+}
+
+// Segnala in console le operazioni che bloccano l'interfaccia.
+final class Stopwatch {
+    private let name: String
+    private let start = CFAbsoluteTimeGetCurrent()
+    init(_ n: String) { name = n }
+    deinit {
+        let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
+        if ms > 60 { print("[lento]", name, ms, "ms") }
+    }
+}
+
+enum StallWatch {
+    private static let queue = DispatchQueue(label: "plancia.stall", qos: .userInteractive)
+    static func start() {
+        queue.asyncAfter(deadline: .now() + 0.25) {
+            let t = CFAbsoluteTimeGetCurrent()
+            DispatchQueue.main.async {
+                let ms = Int((CFAbsoluteTimeGetCurrent() - t) * 1000)
+                if ms > 150 { print("[fermo] interfaccia bloccata", ms, "ms") }
+                start()
+            }
+        }
+    }
+}
+
+// MARK: - Scrivanie
+
+struct Desk: Identifiable, Equatable {
+    let id: UInt64
+    let number: Int        // come in Mission Control: "Scrivania 1, 2, 3…"
+    let position: Int      // posto nella fila dello schermo, contando anche le app a schermo intero
+}
+
+struct DeskDisplay: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let displayID: CGDirectDisplayID
+    let desks: [Desk]
+    let currentID: UInt64
+    let currentPosition: Int
+}
+
+// macOS non offre funzioni pubbliche per le scrivanie: l'elenco si legge da SkyLight (sola lettura) e
+// il cambio si ottiene con lo stesso gesto del trackpad. Se una funzione manca, il menu mostra gli schermi.
+enum Spaces {
+    private typealias MainConn = @convention(c) () -> Int32
+    private typealias CopyDisplays = @convention(c) (Int32) -> Unmanaged<CFArray>?
+    private typealias CopySpaces = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+    private typealias MoveWindows = @convention(c) (Int32, CFArray, UInt64) -> Void
+
+    private typealias AssignProcess = @convention(c) (Int32, Int32, UInt64) -> Int32
+
+    private static let lib = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static func sym<T>(_ name: String, _ type: T.Type) -> T? {
+        guard let l = lib, let p = dlsym(l, name) else { return nil }
+        return unsafeBitCast(p, to: type)
+    }
+    private static let conn: Int32? = sym("SLSMainConnectionID", MainConn.self)?()
+    private static let copyDisplays = sym("SLSCopyManagedDisplaySpaces", CopyDisplays.self)
+    private static let copySpaces = sym("SLSCopySpacesForWindows", CopySpaces.self)
+    private static let moveWindows = sym("SLSMoveWindowsToManagedSpace", MoveWindows.self)
+
+    private static let assignProcess = sym("SLSProcessAssignToSpace", AssignProcess.self)
+
+    // Assegna un'app a una scrivania: annulla anche "Tutti i desktop", che macOS tiene in memoria.
+    @discardableResult
+    static func assign(_ pid: pid_t, to space: UInt64) -> Int32 {
+        guard let c = conn, let f = assignProcess else { return -1 }
+        return f(c, pid, space)
+    }
+
+    private static func num(_ v: Any?) -> UInt64 { (v as? NSNumber)?.uint64Value ?? 0 }
+
+    // Thread principale (usa NSScreen).
+    static func displays() -> [DeskDisplay] {
+        var names: [(uuid: String, name: String, id: CGDirectDisplayID)] = []
+        for s in NSScreen.screens {
+            let did = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+            var uuid = ""
+            if let u = CGDisplayCreateUUIDFromDisplayID(did)?.takeRetainedValue() { uuid = CFUUIDCreateString(nil, u) as String }
+            names.append((uuid, s.localizedName, did))
+        }
+        guard let c = conn, let raw = copyDisplays?(c)?.takeRetainedValue() as? [[String: Any]] else { return [] }
+        var out: [DeskDisplay] = []
+        var n = 0
+        for d in raw {
+            let ident = d["Display Identifier"] as? String ?? ""
+            let list = d["Spaces"] as? [[String: Any]] ?? []
+            let current = num((d["Current Space"] as? [String: Any])?["id64"])
+            var desks: [Desk] = []
+            var pos = 0
+            for (i, sp) in list.enumerated() {
+                let sid = num(sp["id64"])
+                if sid == current { pos = i }
+                if num(sp["type"]) == 0 {
+                    n += 1
+                    desks.append(Desk(id: sid, number: n, position: i))
+                }
+            }
+            // Con "schermi con spazi separati" spento c'è una sola fila, chiamata "Main".
+            guard let m = names.first(where: { $0.uuid == ident }) ?? names.first else { continue }
+            out.append(DeskDisplay(id: ident, name: m.name, displayID: m.id, desks: desks,
+                                   currentID: current, currentPosition: pos))
+        }
+        return out
+    }
+
+    static func spaces(ofWindow number: Int) -> [UInt64] {
+        guard let c = conn, let r = copySpaces?(c, 7, [NSNumber(value: number)] as CFArray)?.takeRetainedValue() else { return [] }
+        return (r as? [NSNumber])?.map { $0.uint64Value } ?? []
+    }
+
+    static func tryMove(_ numbers: [Int], to space: UInt64) {
+        guard let c = conn, !numbers.isEmpty else { return }
+        moveWindows?(c, numbers.map { NSNumber(value: $0) } as CFArray, space)
+    }
+
+    // Una scrivania a destra o a sinistra sullo schermo dove si trova il puntatore.
+    static func swipe(right: Bool) {
+        let sign: Double = right ? 1 : -1
+        func f(_ n: UInt32) -> CGEventField { CGEventField(rawValue: n)! }
+        for phase in [Int64(1), 2, 4] {
+            guard let e = CGEvent(source: nil), let g = CGEvent(source: nil) else { return }
+            e.setIntegerValueField(f(55), value: 30)
+            e.setIntegerValueField(f(110), value: 23)
+            e.setIntegerValueField(f(132), value: phase)
+            e.setIntegerValueField(f(123), value: 1)
+            e.setDoubleValueField(f(124), value: sign * 0.000016)
+            e.setDoubleValueField(f(129), value: sign * 400)
+            e.setDoubleValueField(f(130), value: sign * 400)
+            g.setIntegerValueField(f(55), value: 29)
+            e.post(tap: .cgSessionEventTap)
+            g.post(tap: .cgSessionEventTap)
+            usleep(8000)
+        }
+    }
+}
+
+extension Hub {
+    // Finestre rimaste su tutte le scrivanie: si fissano su quella visibile, da dove poi si spostano a piacere.
+    func unstick() {
+        let watch = Stopwatch("unstick"); defer { _ = watch }
+        if relocating { return }
+        let shown = Spaces.displays()
+        let current = Set(shown.map { $0.currentID })
+        let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var pids = instances.compactMap { $0.app?.processIdentifier }
+        pids.append(ProcessInfo.processInfo.processIdentifier)
+        for pid in pids {
+            for w in all {
+                guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                      (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                      let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue else { continue }
+                let box = (w[kCGWindowBounds as String] as? [String: Any]).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
+                guard box.width > 500, box.height > 350 else { continue }
+                let on = Spaces.spaces(ofWindow: n)
+                guard on.count > 1, let target = on.first(where: { current.contains($0) }) else { continue }
+                let rc = Spaces.assign(pid, to: target)
+                usleep(60_000)
+                print("[scrivanie] pid \(pid) finestra \(n): da \(on) a \(Spaces.spaces(ofWindow: n)), esito \(rc)")
+                break
+            }
+        }
+        refreshDesks()
+    }
+
+    func refreshDesks() {
+        let watch = Stopwatch("refreshDesks"); defer { _ = watch }
+        let d = Spaces.displays()
+        if d != desks { desks = d }
+    }
+
+    var currentDesk: Desk? {
+        guard let w = barWindow else { return nil }
+        let here = Spaces.spaces(ofWindow: w.windowNumber)
+        for d in desks { if let k = d.desks.first(where: { $0.id == d.currentID && here.contains($0.id) }) { return k } }
+        for d in desks { if let k = d.desks.first(where: { here.contains($0.id) }) { return k } }
+        return nil
+    }
+
+    // Porta Plancia e le finestre dei tab sulla scrivania scelta. Le finestre delle altre app non si
+    // possono spostare direttamente: si riducono nel Dock, si cambia scrivania e si riaprono lì.
+    func move(to desk: Desk, on display: DeskDisplay) {
+        guard !relocating, accessibilityOK, let hubWindow = barWindow else { return }
+        relocating = true
+        let apps = instances.compactMap { i -> pid_t? in
+            guard let a = i.app, !a.isTerminated else { return nil }
+            return a.processIdentifier
+        }
+        let hubNumber = hubWindow.windowNumber
+        let active = activeID
+        let bounds = CGDisplayBounds(display.displayID)
+        let mouse = CGEvent(source: nil)?.location
+
+        func log(_ s: String) { print("[scrivanie]", s) }
+        func onMain<T>(_ f: () -> T) -> T { DispatchQueue.main.sync(execute: f) }
+        func now() -> DeskDisplay? { onMain { Spaces.displays() }.first(where: { $0.id == display.id }) }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            // Finestra principale di ogni app (la più grande), su qualunque scrivania.
+            var windows: [(pid: pid_t, number: Int)] = []
+            let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+            for pid in apps {
+                var best = (0, CGFloat(0))
+                for w in all {
+                    let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+                    let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue
+                    guard owner == pid, layer == 0 else { continue }
+                    guard let b = w[kCGWindowBounds as String] as? [String: Any],
+                          let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+                          let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue,
+                          !Spaces.spaces(ofWindow: n).isEmpty else { continue }
+                    if r.width * r.height > best.1 { best = (n, r.width * r.height) }
+                }
+                if best.0 != 0 { windows.append((pid, best.0)) }
+            }
+            func missing() -> [(pid: pid_t, number: Int)] {
+                windows.filter { !Spaces.spaces(ofWindow: $0.number).contains(desk.id) }
+            }
+            log("macOS \(ProcessInfo.processInfo.operatingSystemVersionString), verso \(desk.number) (\(desk.id)), finestre \(windows.count), da spostare \(missing().count)")
+
+            for w in windows { log("finestra \(w.number) su \(Spaces.spaces(ofWindow: w.number))") }
+            log("Plancia su \(Spaces.spaces(ofWindow: hubNumber))")
+            // Finestre aperte quando valeva ancora "Tutti i desktop": tornano normali riaprendo l'app.
+            let everywhere = windows.filter { Spaces.spaces(ofWindow: $0.number).count > 1 }
+
+            // 1. Via diretta: su alcune versioni di macOS basta questa.
+            for pid in Set(missing().map { $0.pid }) { log("assegno \(pid): \(Spaces.assign(pid, to: desk.id))") }
+            usleep(150_000)
+            log("dopo l'assegnazione: mancano \(missing().count)")
+            Spaces.tryMove(missing().map { $0.number } + [hubNumber], to: desk.id)
+            usleep(250_000)
+            log("dopo la via diretta: mancano \(missing().count), Plancia arrivata \(Spaces.spaces(ofWindow: hubNumber).contains(desk.id))")
+
+            // 2. Riduce nel Dock quelle rimaste indietro.
+            var parked: [AXUIElement] = []
+            for w in missing() {
+                let ax = AXUIElementCreateApplication(w.pid)
+                AXUIElementSetMessagingTimeout(ax, 1.0)
+                if let win = Hub.mainWindow(ax) {
+                    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                    parked.append(win)
+                }
+            }
+            if !parked.isEmpty { usleep(700_000) }
+            onMain { hubWindow.orderOut(nil) }
+
+            // 3. Cambia scrivania sullo schermo giusto, un passo alla volta.
+            CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
+            usleep(60_000)
+            var tries = 0
+            while tries < 24 {
+                guard let d = now(), d.currentID != desk.id else { break }
+                let before = d.currentID
+                Spaces.swipe(right: desk.position > d.currentPosition)
+                var waited = 0
+                while waited < 12, now()?.currentID == before { usleep(80_000); waited += 1 }
+                if waited >= 12 && tries >= 3 { break }
+                tries += 1
+            }
+            let arrived = now()?.currentID == desk.id
+            log("arrivato \(arrived) in \(tries) passi")
+
+            // 4. Riapre tutto qui.
+            onMain {
+                if let s = NSScreen.screens.first(where: {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
+                }) { hubWindow.setFrame(s.visibleFrame, display: true) }
+                hubWindow.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            usleep(150_000)
+            for win in parked { AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+            if !parked.isEmpty { usleep(900_000) }
+            let left = missing()
+            log("alla fine mancano \(left.count), scrivania attuale giusta \(now()?.currentID == desk.id)")
+            if let m = mouse { CGWarpMouseCursorPosition(m) }
+
+            onMain {
+                self.relocating = false
+                self.refreshDesks()
+                self.dockAll(force: true)
+                self.select(active)
+                if !arrived {
+                    self.info("Scrivania non cambiata", "macOS non ha accettato il cambio. Vai tu sulla scrivania che vuoi e scegli di nuovo dal menu.")
+                } else if !everywhere.isEmpty && !self.toldEverywhere {
+                    self.toldEverywhere = true
+                    let names = self.instances.filter { i in everywhere.contains(where: { $0.pid == i.app?.processIdentifier }) }
+                        .map { $0.title + ($0.kind == .app ? "" : " " + $0.displayName) }
+                    self.info("Ancora su tutte le scrivanie", names.joined(separator: ", ") + ": chiudi e riapri una volta e staranno solo dove scegli tu.")
+                } else if !left.isEmpty {
+                    let names = self.instances.filter { i in left.contains(where: { $0.pid == i.app?.processIdentifier }) }.map { $0.title }
+                    self.info("Qualche finestra è rimasta indietro", names.joined(separator: ", ") + ": chiudile e riaprile dal tab per averle su questa scrivania.")
+                }
+            }
+        }
+    }
+}
+
+// In alto a destra: dove sta Plancia e dove spostarla.
+struct DeskMenu: View {
+    @EnvironmentObject var hub: Hub
+    @State private var hover = false
+
+    var body: some View {
+        let here = hub.currentDesk
+        Menu {
+            ForEach(hub.desks) { d in
+                Section(hub.desks.count > 1 ? d.name : "Sposta Plancia su") {
+                    ForEach(d.desks) { k in
+                        Button { hub.move(to: k, on: d) } label: {
+                            Text((k.id == here?.id ? "✓ " : "    ") + "Scrivania \(k.number)")
+                        }
+                        .disabled(k.id == here?.id)
+                    }
+                }
+            }
+            if hub.desks.isEmpty && hub.screenCount > 1 {
+                Button("Schermo successivo") { hub.moveToNextScreen() }
+            }
+        } label: {
+            Image(systemName: "macwindow.on.rectangle")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundColor(Color(white: hub.relocating ? 0.45 : (hover ? 1 : 0.8)))
+                .frame(width: 36, height: 36)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(hover ? 0.13 : 0)))
+                .scaleEffect(hover ? 1.06 : 1)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover {
+            hover = $0
+            if $0 { hub.refreshDesks() }
+        }
+        .animation(.spring(response: 0.25, dampingFraction: 0.7), value: hover)
+        .help(here.map { "Sei su Scrivania \($0.number): clicca per spostare Plancia" } ?? "Sposta Plancia su un'altra scrivania")
+    }
+}
+
+// MARK: - Interfaccia: tab in alto
+
+func usageText(_ w: UsageWindow) -> Text {
+    let r = w.remaining
+    return Text(w.label + " ").foregroundColor(Theme.muted)
+        + Text(barString(r)).foregroundColor(usageColor(r))
+        + Text(" \(Int(r.rounded()))%").foregroundColor(.white)
+}
+
+func resetHelp(_ w: UsageWindow) -> String {
+    var s = "Rimasto nella finestra \(w.label): \(Int(w.remaining.rounded()))%"
+    if let d = w.resetsAt { s += " · si azzera tra \(remainingText(d))" }
+    return s
+}
+
+// Il primo tab, sempre a sinistra: la tua dashboard.
+struct HomeTab: View {
+    @EnvironmentObject var hub: Hub
+    @State private var hover = false
+
+    var body: some View {
+        let active = hub.activeID == nil
+        Button { hub.select(nil) } label: {
+            LogoMark()
+                .frame(width: 24, height: 24)
+                .opacity(active || hover ? 1 : 0.75)
+                .scaleEffect(hover ? 1.12 : 1)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("La mia scrivania")
+        .overlay(TabClick(raisesWindow: true, onPress: { hub.select(nil) }))
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.14), value: active)
+        .animation(.spring(response: 0.25, dampingFraction: 0.7), value: hover)
+        .help("La mia scrivania (⌘1)")
+    }
+}
+
+// Il logo di Plancia: quattro quadrati, il verde in alto a sinistra. Ogni 8 secondi il verde fa il giro in
+// senso orario e torna al suo posto. L'animazione la esegue il sistema grafico, senza ridisegnare la barra.
+struct LogoMark: NSViewRepresentable {
+    @Environment(\.accessibilityReduceMotion) private var reduce
+
+    func makeNSView(context: Context) -> Mark { Mark() }
+    func updateNSView(_ v: Mark, context: Context) { v.setAnimated(!reduce) }
+
+    final class Mark: NSView {
+        private let on = NSColor(Theme.lime).cgColor
+        private let off = NSColor(white: 0.27, alpha: 1).cgColor
+        private let squares = (0..<4).map { _ in CALayer() }     // orario da in alto a sinistra
+        private var animated = false
+        private let cycle = 8.0
+        private let step = 0.32
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            for (i, q) in squares.enumerated() {
+                q.backgroundColor = i == 0 ? on : off
+                layer?.addSublayer(q)
+            }
+            setAccessibilityElement(false)
+        }
+
+        required init?(coder: NSCoder) { fatalError("non usato") }
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            let side = min(bounds.width, bounds.height)
+            let gap = side * 0.08
+            let q = (side - gap) / 2
+            let spots = [CGPoint(x: 0, y: 0), CGPoint(x: q + gap, y: 0), CGPoint(x: q + gap, y: q + gap), CGPoint(x: 0, y: q + gap)]
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for (l, o) in zip(squares, spots) {
+                l.frame = CGRect(origin: o, size: CGSize(width: q, height: q))
+                l.cornerRadius = q * 0.26
+            }
+            CATransaction.commit()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            restart()
+        }
+
+        func setAnimated(_ v: Bool) {
+            guard v != animated else { return }
+            animated = v
+            restart()
+        }
+
+        private func restart() {
+            for q in squares { q.removeAnimation(forKey: "giro") }
+            guard animated, window != nil else { return }
+            let start = cycle - step * 4 - 0.2      // sta fermo, poi parte il giro
+            let fade = 0.14
+            func at(_ t: Double) -> NSNumber { NSNumber(value: min(1, max(0, t / cycle))) }
+            for (i, q) in squares.enumerated() {
+                let a = CAKeyframeAnimation(keyPath: "backgroundColor")
+                if i == 0 {
+                    let back = start + step * 4
+                    a.values = [on, on, off, off, on, on]
+                    a.keyTimes = [0, at(start), at(start + fade), at(back - fade), at(back), 1]
+                } else {
+                    let t = start + step * Double(i)
+                    a.values = [off, off, on, on, off, off]
+                    a.keyTimes = [0, at(t - fade), at(t), at(t + step - fade), at(t + step), 1]
+                }
+                a.duration = cycle
+                a.repeatCount = .infinity
+                q.add(a, forKey: "giro")
+            }
+        }
+    }
+}
+
+// Riceve il clic anche quando davanti c'è un'altra app: senza, il primo clic servirebbe solo ad
+// attivare Plancia, che coprirebbe la finestra reale. Gestisce anche lo spostamento dei tab.
+struct TabClick: NSViewRepresentable {
+    var raisesWindow = false
+    var onPress: () -> Void
+    var onDrag: (CGFloat) -> Void = { _ in }
+    var onDrop: (CGFloat) -> Void = { _ in }
+
+    func makeNSView(context: Context) -> Catcher {
+        let v = Catcher()
+        v.setAccessibilityElement(false)
+        v.config = self
+        return v
+    }
+
+    func updateNSView(_ v: Catcher, context: Context) { v.config = self }
+
+    final class Catcher: NSView {
+        var config: TabClick?
+        private var startX: CGFloat = 0
+        private var dragging = false
+
+        // Il clic destro passa sotto, al menu contestuale.
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            switch NSApp.currentEvent?.type {
+            case .rightMouseDown, .rightMouseUp, .otherMouseDown: return nil
+            default: return super.hitTest(point)
+            }
+        }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { config?.raisesWindow == false }
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func mouseDown(with event: NSEvent) {
+            if config?.raisesWindow == false { NSApp.preventWindowOrdering() }
+            startX = event.locationInWindow.x
+            dragging = false
+            config?.onPress()
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            let dx = event.locationInWindow.x - startX
+            if abs(dx) > 8 { dragging = true }
+            if dragging { config?.onDrag(dx) }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            if dragging { config?.onDrop(event.locationInWindow.x - startX) }
+            dragging = false
+        }
+    }
+}
+
+struct TabItem: View {
+    @ObservedObject var inst: Instance
+    @EnvironmentObject var hub: Hub
+    @State private var hover = false
+    @State private var dragX: CGFloat = 0
+    @State private var width: CGFloat = 200
+
+    private var dot: Color {
+        if inst.unread { return Theme.lime }
+        if inst.busy { return Theme.amber }
+        switch inst.status {
+        case "attivo": return Theme.green
+        case "avvio…": return Theme.amber
+        case "errore": return Theme.red
+        default: return Theme.muted
+        }
+    }
+
+    @ViewBuilder private var usageLine: some View {
+        if inst.kind == .app {
+            EmptyView()
+        } else if let u = inst.usage, u.primary != nil || u.secondary != nil {
+            HStack(spacing: 10) {
+                if let p = u.primary { usageText(p).help(resetHelp(p)) }
+                if let s = u.secondary { usageText(s).help(resetHelp(s)) }
+            }
+            .font(mono(10))
+        } else if inst.kind == .codex {
+            Text(inst.usageNote.map { "uso: \($0)" } ?? "uso: lettura…")
+                .font(mono(10))
+                .foregroundColor(Theme.muted)
+                .lineLimit(1)
+        } else {
+            Text("uso: n/d")
+                .font(mono(10))
+                .foregroundColor(Theme.muted)
+                .help("Claude Desktop non rende leggibile l'uso rimasto ad altri programmi. Lo trovi in Impostazioni ▸ Utilizzo.")
+        }
+    }
+
+    private var ramLine: String {
+        var s = inst.app == nil ? "RAM —" : "RAM \(fmtMB(inst.ramMB))"
+        if inst.serverCount > 0 { s += " · \(inst.serverCount) server" }
+        if inst.busy { s += " · al lavoro" } else if inst.unread { s += " · finito" }
+        return s
+    }
+
+    private var subtitle: String {
+        inst.kind == .app ? "" : inst.displayName
+    }
+
+    var body: some View {
+        let active = hub.activeID == inst.id
+        HStack(spacing: 4) {
+            Button { hub.select(inst.id) } label: {
+                HStack(spacing: 10) {
+                    Text(inst.glyph)
+                        .font(mono(12, .medium))
+                        .foregroundColor(inst.color)
+                        .frame(width: 28, height: 28)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(inst.color.opacity(0.7), lineWidth: 1))
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Circle().fill(dot).frame(width: inst.unread ? 8 : 6, height: inst.unread ? 8 : 6)
+                            Text(inst.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                            Text(subtitle)
+                                .font(mono(11))
+                                .foregroundColor(Theme.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        usageLine
+                        Text(ramLine).font(mono(10)).foregroundColor(Theme.muted)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .overlay(TabClick(onPress: { hub.select(inst.id) },
+                              onDrag: { dragX = $0 },
+                              onDrop: { dx in
+                                  dragX = 0
+                                  hub.shift(inst.id, by: Int((dx / (width + 6)).rounded()))
+                              }))
+
+            Button { hub.askRemove(inst) } label: {
+                Text("×").font(mono(16)).foregroundColor(Theme.muted)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .opacity(hover || active ? 1 : 0)
+            .help("Chiudi tab e app")
+        }
+        .padding(.horizontal, 10)
+        .frame(minWidth: 170, idealWidth: 270, maxWidth: 290)
+        .frame(height: 58)
+        .background(RoundedRectangle(cornerRadius: 9).fill(active ? Color(white: 0.15) : (hover ? Color(white: 0.09) : Color(white: 0.045))))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color(white: active ? 0.46 : 0.24), lineWidth: 1).allowsHitTesting(false))
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.14), value: active)
+        .animation(.easeOut(duration: 0.14), value: hover)
+        .background(GeometryReader { g in
+            Color.clear
+                .onAppear { width = g.size.width }
+                .onChange(of: g.size.width) { width = $0 }
+        })
+        .offset(x: dragX)
+        .zIndex(dragX == 0 ? 0 : 1)
+        .contextMenu {
+            if inst.kind != .app {
+                Button("Cambia email…") { hub.rename(inst) }
+                if hub.usesMainApp(inst) {
+                    Button("Usa un profilo separato…") { hub.setMainApp(inst, false) }
+                } else {
+                    Button("Usa le chat e le impostazioni di tutti i giorni…") { hub.setMainApp(inst, true) }
+                }
+            }
+            Button(inst.kind == .app ? "Chiudi l'app" : "Iberna (chiudi l'app, tieni il tab)") { hub.hibernate(inst) }
+            Button("Chiudi tab e app") { hub.askRemove(inst) }
+        }
+    }
+}
+
+struct RamWidget: View {
+    @EnvironmentObject var hub: Hub
+
+    private var pressureColor: Color {
+        hub.pressure >= 4 ? Theme.red : (hub.pressure == 2 ? Theme.amber : Theme.green)
+    }
+    private var line: Text {
+        let total = max(hub.memTotalGB, 0.1)
+        let pct = min(100, hub.memUsedGB / total * 100)
+        return Text("RAM ").foregroundColor(Theme.muted)
+            + Text(barString(pct, cells: 10)).foregroundColor(pressureColor)
+            + Text(String(format: " %.1f/%.0f GB", hub.memUsedGB, hub.memTotalGB)).foregroundColor(.white)
+    }
+
+    var body: some View {
+        Button { hub.panel = hub.panel == "ram" ? nil : "ram" } label: {
+            line.font(mono(11)).lineLimit(1).fixedSize()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .modifier(HoverGlow())
+        .popover(isPresented: hub.panelBinding("ram"), arrowEdge: .top) {
+            RamPanel().environmentObject(hub).modifier(FloatingPanel())
+        }
+    }
+}
+
+extension Hub {
+    func panelBinding(_ name: String) -> Binding<Bool> {
+        Binding(get: { self.panel == name }, set: { on in
+            if on { self.panel = name } else if self.panel == name { self.panel = nil }
+        })
+    }
+}
+
+// I pannelli stanno sopra qualsiasi finestra, anche quella dell'app agganciata.
+struct FloatingPanel: ViewModifier {
+    func body(content: Content) -> some View {
+        content.background(WindowAccessor { $0.level = .popUpMenu })
+    }
+}
+
+struct RamPanel: View {
+    @EnvironmentObject var hub: Hub
+
+    var body: some View {
+        let rows = hub.instances.filter { $0.app != nil }
+        let inApps = rows.reduce(0.0) { $0 + $1.ramMB }
+        VStack(alignment: .leading, spacing: 8) {
+            Text("RAM per profilo").font(.system(size: 12, weight: .semibold))
+            if rows.isEmpty {
+                Text("Nessun profilo acceso.").font(mono(11)).foregroundColor(Theme.muted)
+            }
+            ForEach(rows) { inst in
+                HStack {
+                    Text(inst.glyph).foregroundColor(inst.color)
+                    Text(inst.kind == .app ? inst.title : inst.displayName).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text(fmtMB(inst.ramMB))
+                }
+                .font(mono(11))
+            }
+            Divider()
+            HStack {
+                Text("Altro sul Mac").foregroundColor(Theme.muted)
+                Spacer()
+                Text(fmtMB(max(0, hub.memUsedGB * 1024 - inApps)))
+            }
+            .font(mono(11))
+            if let a = hub.advice {
+                Button(a.text) { hub.applyAdvice() }.buttonStyle(SoftButton(tint: Theme.amber))
+            }
+            Text("Il conteggio somma l'app e tutti i suoi processi: è una stima per eccesso.")
+                .font(.system(size: 10)).foregroundColor(Theme.muted)
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+}
+
+struct BarView: View {
+    @EnvironmentObject var hub: Hub
+
+    private var addMenu: some View {
+        Menu {
+            Button("Codex · nuovo profilo") { hub.add(.codex) }
+            Button("Claude · nuovo profilo") { hub.add(.claude) }
+            Button("Altra app…") { hub.addApp() }
+            Divider()
+            Button("Cambia app Codex…") { hub.chooseApp(.codex) }
+            Button("Cambia app Claude…") { hub.chooseApp(.claude) }
+        } label: {
+            Text("+")
+                .font(mono(16, .medium))
+                .foregroundColor(Color(white: 0.85))
+                .frame(width: 36, height: 36)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 36, height: 36)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Spacer().frame(width: 78)   // spazio per i pulsanti della finestra
+            HomeTab().padding(.horizontal, 10)
+            ForEach(hub.instances) { inst in
+                TabItem(inst: inst)
+            }
+            addMenu
+
+            Spacer(minLength: 12)
+
+            if !hub.accessibilityOK {
+                Button {
+                    hub.repairAccessibility()
+                } label: {
+                    Text("serve il permesso Accessibilità ▸ ripara")
+                        .font(mono(11))
+                        .foregroundColor(Theme.amber)
+                }
+                .buttonStyle(.plain)
+            }
+            DeskMenu()
+                .padding(.leading, 6)
+                .padding(.trailing, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.bar)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+        .foregroundColor(.white)
+    }
+}
+
+// MARK: centro: segnaposto dietro la finestra reale
+
+struct BackdropView: View {
+    @EnvironmentObject var hub: Hub
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text(">_")
+                .font(mono(34, .medium))
+                .foregroundColor(Theme.border)
+            if !hub.accessibilityOK {
+                Text("Manca il permesso Accessibilità: senza, le app non si incastrano qui dentro.")
+                    .font(mono(12))
+                    .foregroundColor(Theme.muted)
+            } else if let id = hub.activeID, let inst = hub.instances.first(where: { $0.id == id }) {
+                BackdropNote(inst: inst)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.bg)
+    }
+}
+
+struct BackdropNote: View {
+    @ObservedObject var inst: Instance
+    @EnvironmentObject var hub: Hub
+
+    private var message: String {
+        switch inst.status {
+        case "avvio…": return "Avvio di \(inst.title)…"
+        case "attivo": return "\(inst.title) è aperta"
+        case "errore": return "\(inst.title) non è partita"
+        default: return "\(inst.title) è chiusa"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Text(message)
+                .font(mono(12))
+                .foregroundColor(Theme.muted)
+            if inst.status != "avvio…" {
+                Button(inst.app == nil ? "Riapri" : "Porta davanti") { hub.select(inst.id) }
+                    .padding(.top, 4)
+            }
+            if !inst.dockNote.isEmpty {
+                Text(inst.dockNote)
+                    .font(mono(10))
+                    .foregroundColor(Theme.amber)
+            }
+        }
+    }
+}
+
+// MARK: - La mia: dashboard
+
+struct HomeView: View {
+    @EnvironmentObject var gh: GitHub
+    @AppStorage("ghWidth") private var ghWidth = 320.0
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ProjectsColumn().frame(width: 220)
+            Rectangle().fill(Theme.line).frame(width: 1)
+            GeometryReader { g in
+                ZStack(alignment: .trailing) {
+                    BoardColumn().frame(width: g.size.width, height: g.size.height)
+                    if gh.preview != nil {
+                        Color.black.opacity(0.55)
+                            .contentShape(Rectangle())
+                            .onTapGesture { gh.closePreview() }
+                            .transition(.opacity)
+                    }
+                    if let p = gh.preview {
+                        GitHubPreview(item: p)
+                            .frame(width: min(760, g.size.width))
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+                .clipped()
+                .animation(.spring(response: 0.32, dampingFraction: 0.88), value: gh.preview != nil)
+            }
+            ResizeHandle(width: $ghWidth, range: 260...620, initial: 320)
+            GitHubColumn().frame(width: CGFloat(ghWidth))
+        }
+        .background(Theme.bg)
+    }
+}
+
+func sectionTitle(_ s: String) -> some View {
+    Text(s)
+        .font(mono(10, .medium))
+        .foregroundColor(Theme.muted)
+}
+
+// Immagine scelta, simbolo, logo "project-<nome>" fra gli asset oppure iniziale.
+struct ProjectIcon: View {
+    let project: Project
+    var size: CGFloat = 22
+
+    static let dir = Hub.base.appendingPathComponent("icons", isDirectory: true)
+    private static let cache = NSCache<NSString, NSImage>()
+
+    private var image: NSImage? {
+        if let i = project.icon, i.hasPrefix("file:") {
+            let name = String(i.dropFirst(5))
+            if let c = ProjectIcon.cache.object(forKey: name as NSString) { return c }
+            guard let img = NSImage(contentsOf: ProjectIcon.dir.appendingPathComponent(name)) else { return nil }
+            ProjectIcon.cache.setObject(img, forKey: name as NSString)
+            return img
+        }
+        if project.icon == nil {
+            return NSImage(named: "project-" + project.name.lowercased().filter { $0.isLetter || $0.isNumber })
+        }
+        return nil
+    }
+
+    var body: some View {
+        Group {
+            if let img = image {
+                Image(nsImage: img).resizable().interpolation(.high).scaledToFit()
+            } else if let i = project.icon, i.hasPrefix("sf:") {
+                Image(systemName: String(i.dropFirst(3))).font(.system(size: size * 0.62, weight: .medium)).foregroundColor(Color(white: 0.85))
+            } else {
+                Text(project.name.prefix(1).uppercased())
+                    .font(.system(size: size * 0.52, weight: .semibold))
+                    .foregroundColor(Color(white: 0.8))
+                    .frame(width: size, height: size)
+                    .background(RoundedRectangle(cornerRadius: size * 0.26).fill(Color(white: 0.17)))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct IconPicker: View {
+    let project: Project
+    let done: () -> Void
+    @EnvironmentObject var store: Store
+
+    private let symbols = ["folder.fill", "briefcase.fill", "cart.fill", "bag.fill", "fork.knife", "party.popper.fill",
+                           "calendar", "envelope.fill", "bubble.left.fill", "phone.fill", "person.2.fill", "building.2.fill",
+                           "hammer.fill", "wrench.and.screwdriver.fill", "terminal.fill", "cpu.fill", "server.rack", "globe",
+                           "chart.bar.fill", "creditcard.fill", "doc.text.fill", "book.fill", "lightbulb.fill", "bolt.fill",
+                           "star.fill", "heart.fill", "camera.fill", "music.note", "airplane", "house.fill"]
+
+    private func pick() {
+        done()
+        let panel = NSOpenPanel()
+        panel.title = "Icona per \(project.name)"
+        panel.allowedContentTypes = [.image]
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let u = panel.url { store.setIcon(project, image: u) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Icona di \(project.name)").font(.system(size: 13, weight: .semibold))
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 6), count: 6), spacing: 6) {
+                ForEach(symbols, id: \.self) { n in
+                    let on = project.icon == "sf:" + n
+                    Button {
+                        store.setIcon(project, "sf:" + n)
+                        done()
+                    } label: {
+                        Image(systemName: n).font(.system(size: 14)).foregroundColor(on ? Theme.lime : Color(white: 0.85))
+                            .frame(width: 32, height: 32).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(HoverGlow(radius: 7))
+                }
+            }
+            HStack(spacing: 8) {
+                Button("Scegli immagine…") { pick() }.buttonStyle(SoftButton())
+                if project.icon != nil {
+                    Button("Automatica") {
+                        store.setIcon(project, nil)
+                        done()
+                    }
+                    .buttonStyle(SoftButton())
+                }
+            }
+        }
+        .padding(16)
+    }
+}
+
+struct ProjectRow: View {
+    let project: Project?          // nil = tutti
+    @EnvironmentObject var store: Store
+    @State private var picking = false
+
+    private var count: Int {
+        store.data.tasks.filter { $0.state != .done && (project == nil || $0.projectID == project?.id) }.count
+    }
+
+    private func chooseFolder(_ p: Project) {
+        let panel = NSOpenPanel()
+        panel.title = "Cartella del progetto \(p.name)"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let u = panel.url { store.setPath(p, u.path) }
+    }
+
+    var body: some View {
+        let selected = store.selectedProject == project?.id
+        Button { store.selectedProject = project?.id } label: {
+            HStack(spacing: 10) {
+                if let p = project {
+                    ProjectIcon(project: p)
+                } else {
+                    Image(systemName: "tray.full.fill").font(.system(size: 13)).foregroundColor(Theme.muted).frame(width: 22, height: 22)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(project?.name ?? "Tutti").font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    if let path = project?.path, !path.isEmpty {
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                            .font(mono(9)).foregroundColor(Theme.muted).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if count > 0 { Text("\(count)").font(mono(10)).foregroundColor(Theme.muted) }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Theme.tabOn : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .modifier(HoverGlow(radius: 8))
+        .contextMenu {
+            if let p = project {
+                Button("Cambia icona…") { picking = true }
+                Button("Scegli la cartella…") { chooseFolder(p) }
+                Divider()
+                Button("Rimuovi progetto") { store.removeProject(p) }
+            }
+        }
+        .popover(isPresented: $picking, arrowEdge: .trailing) {
+            if let p = project { IconPicker(project: p) { picking = false }.environmentObject(store) }
+        }
+    }
+}
+
+struct ProjectsColumn: View {
+    @EnvironmentObject var store: Store
+    @State private var newName = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            sectionTitle("PROGETTI").padding(.bottom, 8).padding(.leading, 8)
+            ProjectRow(project: nil)
+            ForEach(store.data.projects) { p in ProjectRow(project: p) }
+            Spacer()
+            TextField("+ nuovo progetto", text: $newName)
+                .textFieldStyle(.plain)
+                .font(mono(11))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Theme.panel))
+                .onSubmit {
+                    store.addProject(newName)
+                    newName = ""
+                }
+        }
+        .padding(14)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+struct BoardColumn: View {
+    @EnvironmentObject var store: Store
+    @State private var mode = 0
+    @State private var newTask = ""
+
+    private var tasks: [TaskItem] {
+        store.data.tasks.filter { store.selectedProject == nil || $0.projectID == store.selectedProject }
+    }
+
+    private var title: String {
+        store.projectName(store.selectedProject) ?? "Tutti i compiti"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(title).font(.system(size: 18, weight: .semibold))
+                Spacer()
+                ExportMenu()
+                Segments(items: [(0, "Kanban"), (1, "Lista")], selection: $mode)
+                    .frame(width: 160)
+            }
+            TextField("nuovo compito, poi invio", text: $newTask)
+                .textFieldStyle(.plain)
+                .font(mono(12))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.panel))
+                .onSubmit {
+                    store.addTask(newTask)
+                    newTask = ""
+                }
+            if mode == 0 {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(TaskState.allCases, id: \.self) { st in
+                        KanbanColumn(state: st, tasks: tasks.filter { $0.state == st })
+                    }
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                TaskList(tasks: tasks)
+            }
+        }
+        .padding(20)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+struct KanbanColumn: View {
+    let state: TaskState
+    let tasks: [TaskItem]
+    @EnvironmentObject var gh: GitHub
+    @EnvironmentObject var store: Store
+    @State private var targeted = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle(state.title.uppercased())
+                Spacer()
+                Text("\(tasks.count)").font(mono(10)).foregroundColor(Theme.muted)
+            }
+            .padding(.horizontal, 4)
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(tasks) { t in
+                        TaskCard(task: t).transition(.scale(scale: 0.94).combined(with: .opacity))
+                    }
+                    if tasks.isEmpty {
+                        Text(targeted ? "lascia qui" : (state == .todo ? "scrivi un compito o trascina da GitHub" : "trascina qui"))
+                            .font(.system(size: 11))
+                            .foregroundColor(targeted ? Theme.lime : Color(white: 0.38))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 22)
+                            .transition(.asymmetric(insertion: .opacity.animation(.easeIn(duration: 0.15).delay(0.25)), removal: .identity))
+                    }
+                }
+                .padding(2)
+                .animation(.spring(response: 0.3, dampingFraction: 0.82), value: tasks.map { $0.id })
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(RoundedRectangle(cornerRadius: 10).fill(targeted ? Theme.lime.opacity(0.07) : Theme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(targeted ? Theme.lime.opacity(0.8) : Color(white: 0.11), style: StrokeStyle(lineWidth: 1, dash: targeted ? [5, 4] : []))
+            .allowsHitTesting(false))
+        .animation(.easeOut(duration: 0.12), value: targeted)
+        .dropDestination(for: String.self) { items, _ in
+            for s in items { store.drop(s, on: state, github: gh.items) }
+            return true
+        } isTargeted: { targeted = $0 }
+    }
+}
+
+struct TaskCard: View {
+    let task: TaskItem
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var hub: Hub
+    @EnvironmentObject var gh: GitHub
+    @State private var hover = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(task.title)
+                    .font(.system(size: 12))
+                    .strikethrough(task.state == .done)
+                    .foregroundColor(task.state == .done ? Theme.muted : .white)
+                    .fixedSize(horizontal: false, vertical: true)
+                if store.selectedProject == nil, let pr = store.data.projects.first(where: { $0.id == task.projectID }) {
+                    HStack(spacing: 5) {
+                        ProjectIcon(project: pr, size: 13)
+                        Text(pr.name).font(mono(9)).foregroundColor(Theme.muted)
+                    }
+                }
+                if let k = task.ghKey {
+                    Button { gh.open(task) } label: {
+                        HStack(spacing: 6) {
+                            GHBadge(isPR: task.isPR)
+                            Text(k.split(separator: "/").last.map(String.init) ?? k)
+                                .font(mono(9)).foregroundColor(Theme.muted).lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Anteprima")
+                }
+            }
+            Spacer(minLength: 4)
+            Button {
+                store.setState(task.id, task.state == .done ? .todo : .done)
+            } label: {
+                Text(task.state == .done ? "↺" : "✓").font(mono(12)).foregroundColor(Theme.lime)
+            }
+            .buttonStyle(.plain)
+            .opacity(hover ? 1 : 0.25)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottomTrailing) {
+            Group {
+                if store.running.contains(task.id) {
+                    Text("Codex al lavoro…").font(.system(size: 10, weight: .medium)).foregroundColor(Theme.amber)
+                } else if hub.lookingFor == task.id {
+                    Text("cerco la cartella…").font(.system(size: 10)).foregroundColor(Theme.muted)
+                } else if hover && task.state != .done {
+                    Button { hub.runTask(task) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill").font(.system(size: 8))
+                            Text("Codex").font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundColor(Kind.codex.color)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color(white: 0.2)))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Fai lavorare Codex su questo compito")
+                    .transition(.opacity)
+                }
+            }
+            .padding(8)
+        }
+        .modifier(CardSurface(hover: hover, selected: task.ghKey != nil && gh.preview?.key == task.ghKey))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .onTapGesture { if task.ghKey != nil { gh.open(task) } }
+        .draggable(task.id.uuidString)
+        .contextMenu {
+            if task.ghKey != nil {
+                Button("Anteprima") { gh.open(task) }
+                Button("Apri su GitHub") {
+                    if let u = task.url.flatMap(URL.init(string:)) { NSWorkspace.shared.open(u) }
+                }
+                Divider()
+            }
+            Button("Da fare") { store.setState(task.id, .todo) }
+            Button("In corso") { store.setState(task.id, .doing) }
+            Button("Fatto") { store.setState(task.id, .done) }
+            Divider()
+            Button("Fai lavorare Codex…") { hub.runTask(task) }
+            if task.result != nil { Button("Mostra il risultato") { hub.showResult(task) } }
+            Divider()
+            Button("Elimina") { store.deleteTask(task.id) }
+        }
+    }
+}
+
+struct TaskList: View {
+    let tasks: [TaskItem]
+    @EnvironmentObject var gh: GitHub
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var hub: Hub
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(TaskState.allCases, id: \.self) { st in
+                    let items = tasks.filter { $0.state == st }
+                    if !items.isEmpty {
+                        sectionTitle(st.title.uppercased()).padding(.top, 10).padding(.bottom, 4)
+                        ForEach(items) { t in
+                            HStack(spacing: 10) {
+                                Button {
+                                    store.setState(t.id, t.state == .done ? .todo : .done)
+                                } label: {
+                                    Text(t.state == .done ? "☑" : "☐").font(mono(14))
+                                        .foregroundColor(t.state == .done ? Theme.lime : Theme.muted)
+                                }
+                                .buttonStyle(.plain)
+                                Text(t.title)
+                                    .font(.system(size: 13))
+                                    .strikethrough(t.state == .done)
+                                    .foregroundColor(t.state == .done ? Theme.muted : .white)
+                                Spacer()
+                                if let k = t.ghKey {
+                                    Button {
+                                        gh.open(t)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            GHBadge(isPR: t.isPR)
+                                            Text(k.split(separator: "/").last.map(String.init) ?? k)
+                                                .font(mono(10)).foregroundColor(Theme.muted).lineLimit(1)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                if let n = store.projectName(t.projectID) {
+                                    Text(n).font(mono(10)).foregroundColor(Theme.muted)
+                                }
+                            }
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 8)
+                            .modifier(HoverGlow())
+                            .contextMenu {
+                                Button("In corso") { store.setState(t.id, .doing) }
+                                Button("Fai lavorare Codex…") { hub.runTask(t) }
+                                if t.result != nil { Button("Mostra il risultato") { hub.showResult(t) } }
+                                Button("Elimina") { store.deleteTask(t.id) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .dropDestination(for: String.self) { items, _ in
+            for s in items where s.hasPrefix("gh:") { store.drop(s, on: .todo, github: gh.items) }
+            return true
+        }
+    }
+}
+
+// MARK: - Cartelle di lavoro
+
+struct WorkFolder {
+    let path: String
+    var uses: Int
+    var last: Date
+    var remote: String?        // owner/repo
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+// Trova le cartelle in cui Codex e Claude hanno già lavorato. Legge solo il percorso, non le conversazioni.
+enum WorkFolders {
+    private static let fm = FileManager.default
+
+    static func collect(homes: [String]) -> [WorkFolder] {
+        var raw: [String: (Int, Date)] = [:]
+        func add(_ path: String, _ n: Int, _ d: Date) {
+            guard path.hasPrefix("/"), path != "/", path != NSHomeDirectory() else { return }
+            let old = raw[path] ?? (0, .distantPast)
+            raw[path] = (old.0 + n, max(old.1, d))
+        }
+        for h in homes {
+            // Progetti elencati nella configurazione di Codex: [projects."/percorso"]
+            if let toml = try? String(contentsOfFile: h + "/config.toml", encoding: .utf8) {
+                for line in toml.components(separatedBy: "\n") {
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    guard t.hasPrefix("[projects.") else { continue }
+                    let q = t.components(separatedBy: CharacterSet(charactersIn: "\"'"))
+                    if q.count >= 2 { add(q[1], 1, .distantPast) }
+                }
+            }
+            for (file, date) in newest(in: h + "/sessions", ext: "jsonl", limit: 300) {
+                if let c = cwd(file) { add(c, 1, date) }
+            }
+        }
+        let user = NSHomeDirectory()
+        if let d = fm.contents(atPath: user + "/.claude.json"),
+           let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+           let p = o["projects"] as? [String: Any] {
+            for k in p.keys { add(k, 1, .distantPast) }
+        }
+        for (file, date) in newest(in: user + "/Library/Application Support/Claude/claude-code-sessions", ext: "json", limit: 200) {
+            if let c = cwd(file) { add(c, 1, date) }
+        }
+
+        var out: [String: WorkFolder] = [:]
+        for (p, v) in raw {
+            guard let top = root(of: p) else { continue }
+            var f = out[top] ?? WorkFolder(path: top, uses: 0, last: .distantPast, remote: remote(of: top))
+            f.uses += v.0
+            f.last = max(f.last, v.1)
+            out[top] = f
+        }
+        return Array(out.values)
+    }
+
+    // Prima il repo della card, poi il nome del progetto, poi la cartella ricordata, poi le più usate.
+    static func rank(_ list: [WorkFolder], project: String?, repo: String?, saved: String?) -> [WorkFolder] {
+        var all = list
+        if let s = saved, !s.isEmpty, fm.fileExists(atPath: s), !all.contains(where: { $0.path == s }) {
+            all.append(WorkFolder(path: s, uses: 0, last: .distantPast, remote: remote(of: s)))
+        }
+        func plain(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+        let name = project.map(plain) ?? ""
+        func score(_ f: WorkFolder) -> Double {
+            var x = Double(min(f.uses, 50)) / 10
+            if let r = repo {
+                if f.remote?.lowercased() == r.lowercased() { x += 1000 }
+                else if plain(f.name) == plain(r.split(separator: "/").last.map(String.init) ?? r) { x += 300 }
+            }
+            if f.path == saved { x += 200 }
+            if !name.isEmpty {
+                if plain(f.name) == name { x += 100 }
+                else if let r = f.remote, plain(r.split(separator: "/").last.map(String.init) ?? "") == name { x += 80 }
+                else if plain(f.path).contains(name) || plain(f.remote ?? "").contains(name) { x += 30 }
+            }
+            return x
+        }
+        return all.map { ($0, score($0)) }
+            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.last > $1.0.last }
+            .map { $0.0 }
+    }
+
+    private static func newest(in dir: String, ext: String, limit: Int) -> [(String, Date)] {
+        guard let e = fm.enumerator(at: URL(fileURLWithPath: dir), includingPropertiesForKeys: [.contentModificationDateKey],
+                                    options: [.skipsHiddenFiles]) else { return [] }
+        var files: [(String, Date)] = []
+        for case let u as URL in e where u.pathExtension == ext {
+            let d = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            files.append((u.path, d))
+        }
+        return Array(files.sorted { $0.1 > $1.1 }.prefix(limit))
+    }
+
+    private static let cwdPattern = try? NSRegularExpression(pattern: "\"cwd\"\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\")")
+
+    private static func cwd(_ file: String) -> String? {
+        guard let h = FileHandle(forReadingAtPath: file) else { return nil }
+        defer { try? h.close() }
+        guard let d = try? h.read(upToCount: 16_384) else { return nil }
+        let text = String(decoding: d, as: UTF8.self)
+        guard let m = cwdPattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text),
+              let v = (try? JSONSerialization.jsonObject(with: Data(text[r].utf8), options: .fragmentsAllowed)) as? String else { return nil }
+        return v
+    }
+
+    // Risale alla radice del repo. Una copia di lavoro (worktree) porta al repo principale.
+    private static func root(of path: String) -> String? {
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        var cur = path
+        while cur.count > 1 && cur != NSHomeDirectory() {
+            let git = cur + "/.git"
+            if fm.fileExists(atPath: git, isDirectory: &isDir) {
+                if isDir.boolValue { return cur }
+                if let t = try? String(contentsOfFile: git, encoding: .utf8), let r = t.range(of: "gitdir: ") {
+                    let target = t[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let w = target.range(of: "/.git/worktrees/") {
+                        let main = String(target[..<w.lowerBound])
+                        if fm.fileExists(atPath: main) { return main }
+                    }
+                }
+                return cur
+            }
+            cur = (cur as NSString).deletingLastPathComponent
+        }
+        return path
+    }
+
+    private static func remote(of root: String) -> String? {
+        guard let t = try? String(contentsOfFile: root + "/.git/config", encoding: .utf8) else { return nil }
+        for line in t.components(separatedBy: "\n") {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            guard l.hasPrefix("url = "), l.contains("github.com") else { continue }
+            var u = String(l.dropFirst(6))
+            if u.hasSuffix(".git") { u = String(u.dropLast(4)) }
+            let parts = u.split(whereSeparator: { $0 == "/" || $0 == ":" })
+            if parts.count >= 2 { return parts.suffix(2).joined(separator: "/") }
+        }
+        return nil
+    }
+}
+
+// MARK: - GitHub: issue e PR nella to-do
+
+enum Keychain {
+    private static let service = "com.giornozero.hub.github"
+
+    private static func base() -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: "token"]
+    }
+
+    static func read() -> String? {
+        var q = base()
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func write(_ value: String) {
+        delete()
+        var q = base()
+        q[kSecValueData as String] = Data(value.utf8)
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func delete() {
+        SecItemDelete(base() as CFDictionary)
+    }
+}
+
+struct GHItem: Identifiable, Hashable {
+    let key: String        // owner/repo#12
+    let title: String
+    let url: String
+    let repo: String       // owner/repo
+    let isPR: Bool
+    let draft: Bool
+    var why: String
+    var value: Int { Int(key.split(separator: "#").last ?? "") ?? 0 }
+    var number: String { "#" + (key.split(separator: "#").last.map(String.init) ?? "") }
+    var repoName: String { repo.split(separator: "/").last.map(String.init) ?? repo }
+    var id: String { key }
+}
+
+// Il token lo incolli tu una volta sola e resta nel Portachiavi del Mac; Plancia legge soltanto.
+final class GitHub: ObservableObject {
+    @Published var items: [GHItem] = []
+    @Published var loading = false
+    @Published var error: String?
+    @Published var connected = Keychain.read() != nil
+    @Published var preview: GHItem?
+    @Published var detail: GHDetail?
+    @Published var previewError: String?
+    var cache: [String: GHDetail] = [:]
+    private var lastRefresh = Date.distantPast
+
+    func refreshIfOld() {
+        if connected && Date().timeIntervalSince(lastRefresh) > 120 { refresh() }
+    }
+
+    func connect(_ token: String) {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        Keychain.write(t)
+        connected = true
+        refresh()
+    }
+
+    func disconnect() {
+        Keychain.delete()
+        connected = false
+        items = []
+        error = nil
+        preview = nil
+        detail = nil
+        cache = [:]
+    }
+
+    func refresh() {
+        guard let token = Keychain.read() else { connected = false; return }
+        if loading { return }
+        loading = true
+        lastRefresh = Date()
+        error = nil
+        Task.detached(priority: .utility) { [weak self] in
+            // Issue e PR si chiedono separatamente: con alcuni token GitHub rifiuta le ricerche miste.
+            let queries: [(String, String)] = [
+                ("is:issue is:open archived:false assignee:@me", "assegnata a te"),
+                ("is:issue is:open archived:false author:@me", "aperta da te"),
+                ("is:issue is:open archived:false involves:@me", "ti riguarda"),
+                ("is:pr is:open archived:false review-requested:@me", "da revisionare"),
+                ("is:pr is:open archived:false author:@me", "tua"),
+                ("is:pr is:open archived:false assignee:@me", "assegnata a te"),
+                ("is:pr is:open archived:false involves:@me", "ti riguarda")
+            ]
+            var found: [String: GHItem] = [:]
+            var order: [String] = []
+            var err: String?
+            search: for (q, why) in queries {
+                pages: for page in 1...3 {
+                var comps = URLComponents(string: "https://api.github.com/search/issues")!
+                comps.queryItems = [
+                    URLQueryItem(name: "q", value: q),
+                    URLQueryItem(name: "per_page", value: "100"),
+                    URLQueryItem(name: "page", value: String(page)),
+                    URLQueryItem(name: "sort", value: "created")
+                ]
+                var req = URLRequest(url: comps.url!)
+                req.timeoutInterval = 15
+                req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                req.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+                req.setValue("Plancia", forHTTPHeaderField: "User-Agent")
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if code == 401 { err = "Token non valido o scaduto"; break search }
+                    guard code == 200,
+                          let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let arr = obj["items"] as? [[String: Any]] else {
+                        err = "GitHub ha risposto \(code)"
+                        break pages
+                    }
+                    for it in arr {
+                        guard let number = it["number"] as? Int,
+                              let title = it["title"] as? String,
+                              let url = it["html_url"] as? String,
+                              let repoURL = it["repository_url"] as? String else { continue }
+                        let parts = repoURL.split(separator: "/")
+                        guard parts.count >= 2 else { continue }
+                        let repo = String(parts[parts.count - 2]) + "/" + String(parts[parts.count - 1])
+                        let key = "\(repo)#\(number)"
+                        if var old = found[key] {
+                            if why != "ti riguarda" && !old.why.contains(why) { old.why += " · " + why }
+                            found[key] = old
+                        } else {
+                            found[key] = GHItem(key: key, title: title, url: url, repo: repo,
+                                                isPR: it["pull_request"] != nil,
+                                                draft: (it["draft"] as? Bool) ?? false, why: why)
+                            order.append(key)
+                        }
+                    }
+                    if arr.count < 100 { break pages }
+                } catch {
+                    err = error.localizedDescription
+                    break pages
+                }
+                }
+            }
+            // Come su GitHub: dal numero più alto al più basso.
+            let result = order.compactMap { found[$0] }.sorted { ($0.value, $0.key) > ($1.value, $1.key) }
+            let message = err
+            await MainActor.run {
+                guard let self = self else { return }
+                self.loading = false
+                self.error = message
+                if message == nil { if self.items != result { self.items = result } }
+                else if self.items.isEmpty { self.items = result }
+            }
+        }
+    }
+}
+
+extension Store {
+    // Aggiunge alla to-do le voci GitHub non ancora presenti. Senza un progetto aperto si usa quello con il nome del repo.
+    @discardableResult
+    func addGitHub(_ items: [GHItem], state: TaskState = .todo) -> Int {
+        var tasks = data.tasks
+        var added = 0
+        for it in items where !tasks.contains(where: { $0.ghKey == it.key }) {
+            let repoName = (it.repo.split(separator: "/").last.map(String.init) ?? "").lowercased()
+            // Il progetto aperto ha la precedenza: la card deve comparire dove l'hai lasciata.
+            let pid = selectedProject ?? data.projects.first(where: {
+                $0.name.lowercased() == repoName
+                    || (!$0.path.isEmpty && URL(fileURLWithPath: $0.path).lastPathComponent.lowercased() == repoName)
+            })?.id
+            tasks.append(TaskItem(title: it.title, state: state, projectID: pid,
+                                  doneAt: state == .done ? Date() : nil, ghKey: it.key, url: it.url))
+            added += 1
+        }
+        if added > 0 { data.tasks = tasks }
+        return added
+    }
+
+    // Rilascio su una colonna: una card esistente (UUID) oppure una voce GitHub ("gh:owner/repo#12").
+    func drop(_ payload: String, on state: TaskState, github: [GHItem]) {
+        if payload.hasPrefix("gh:") {
+            let key = String(payload.dropFirst(3))
+            if let t = data.tasks.first(where: { $0.ghKey == key }) {
+                setState(t.id, state)
+            } else if let it = github.first(where: { $0.key == key }) {
+                addGitHub([it], state: state)
+            }
+        } else if let id = UUID(uuidString: payload) {
+            setState(id, state)
+        }
+    }
+
+    func hasGitHub(_ key: String) -> Bool {
+        data.tasks.contains(where: { $0.ghKey == key })
+    }
+}
+
+// Colori come su GitHub: PR aperta verde, bozza grigia (il viola lì vuol dire mergiata). Issue in azzurro.
+struct GHBadge: View {
+    let isPR: Bool
+    var draft = false
+    var showState = false
+    static let issueColor = Color(red: 0.38, green: 0.68, blue: 1.0)
+    static let prColor = Color(red: 0.25, green: 0.77, blue: 0.40)
+
+    var body: some View {
+        let color = isPR ? (draft ? Theme.muted : GHBadge.prColor) : GHBadge.issueColor
+        HStack(spacing: 4) {
+            Image(systemName: isPR ? "arrow.triangle.pull" : "smallcircle.filled.circle")
+                .font(.system(size: 9, weight: .semibold))
+            Text(isPR ? (draft ? "PR bozza" : (showState ? "PR aperta" : "PR")) : "Issue").font(mono(9, .medium))
+        }
+        .foregroundColor(color)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.14)))
+        .fixedSize()
+    }
+}
+
+struct GitHubRow: View {
+    let item: GHItem
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var gh: GitHub
+    @State private var hover = false
+
+    private func openPage() {
+        if let u = URL(string: item.url) { NSWorkspace.shared.open(u) }
+    }
+
+    var body: some View {
+        let added = store.hasGitHub(item.key)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                GHBadge(isPR: item.isPR, draft: item.draft, showState: true)
+                Text(item.repoName + " " + item.number)
+                    .font(mono(10)).foregroundColor(Theme.muted).lineLimit(1)
+                Spacer(minLength: 4)
+                if added {
+                    Text("✓ in lista").font(mono(9)).foregroundColor(Theme.lime)
+                } else {
+                    Button { store.addGitHub([item]) } label: {
+                        Text("+").font(mono(14)).foregroundColor(Theme.lime).frame(width: 18, height: 14)
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(hover ? 1 : 0.35)
+                    .help("Aggiungi a Da fare")
+                }
+            }
+            Text(item.title)
+                .font(.system(size: 12))
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(item.why).font(mono(9)).foregroundColor(Theme.muted).lineLimit(1)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(CardSurface(hover: hover, selected: gh.preview?.key == item.key))
+        .contentShape(Rectangle())
+        .opacity(added && !hover ? 0.55 : 1)
+        .onHover { hover = $0 }
+        .onTapGesture { gh.open(item) }
+        .help("Clic per l'anteprima · trascina in una colonna per aggiungerla")
+        .contextMenu {
+            Button("Anteprima") { gh.open(item) }
+            Button("Apri su GitHub") { openPage() }
+            if !added { Button("Aggiungi a Da fare") { store.addGitHub([item]) } }
+        }
+        .draggable("gh:" + item.key) {
+            HStack(spacing: 8) {
+                GHBadge(isPR: item.isPR, draft: item.draft, showState: true)
+                Text(item.title).font(.system(size: 12)).foregroundColor(.white).lineLimit(1)
+            }
+            .padding(10)
+            .frame(maxWidth: 260, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.15)))
+        }
+    }
+}
+
+// Colonna destra della dashboard.
+struct GitHubColumn: View {
+    @EnvironmentObject var gh: GitHub
+    @EnvironmentObject var store: Store
+    @State private var token = ""
+    @AppStorage("ghFilter") private var filter = 2
+    @State private var search = ""
+    private let timer = Timer.publish(every: 300, on: .main, in: .common).autoconnect()
+
+    @AppStorage("ghScope") private var scope = 0
+
+    private var found: [GHItem] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        if q.isEmpty { return gh.items }
+        return gh.items.filter { $0.title.lowercased().contains(q) || $0.key.lowercased().contains(q) }
+    }
+    private var visible: [GHItem] {
+        let k = GHScope(rawValue: scope) ?? .assigned
+        return found.filter { k.contains($0) }
+    }
+    // I numeri accanto ai filtri seguono la scelta PR / Issue.
+    private func count(_ k: GHScope) -> Int {
+        found.filter { k.contains($0) && (filter == 0 || $0.isPR == (filter == 2)) }.count
+    }
+    private var issues: [GHItem] { visible.filter { !$0.isPR } }
+    private var prs: [GHItem] { visible.filter { $0.isPR } }
+
+    private func connect() {
+        gh.connect(token)
+        token = ""
+    }
+
+    private var setup: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Collega il tuo account per vedere qui le issue e le PR aperte.")
+                .font(.system(size: 12)).foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Crea il token sulla pagina già compilata e incollalo sotto. Il permesso \"repo\" serve per i repository privati; Plancia legge soltanto. Il token resta nel Portachiavi.")
+                .font(.system(size: 11)).foregroundColor(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Crea il token su GitHub") {
+                if let u = URL(string: "https://github.com/settings/tokens/new?description=Plancia&scopes=repo") {
+                    NSWorkspace.shared.open(u)
+                }
+            }
+            SecureField("incolla il token", text: $token)
+                .textFieldStyle(.plain)
+                .font(mono(12))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.panel))
+                .onSubmit { connect() }
+            Button("Collega") { connect() }
+                .disabled(token.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+    }
+
+    private func scopeChip(_ k: GHScope, _ title: String) -> some View {
+        let on = scope == k.rawValue
+        return Button {
+            withAnimation(.easeOut(duration: 0.16)) { scope = k.rawValue }
+        } label: {
+            HStack(spacing: 5) {
+                Text(title).foregroundColor(on ? Theme.lime : Theme.muted)
+                Text(String(count(k))).foregroundColor(on ? Theme.lime.opacity(0.7) : Color(white: 0.4))
+            }
+            .font(.system(size: 11, weight: .medium))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(on ? Theme.lime.opacity(0.12) : Color(white: 0.07)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .modifier(HoverGlow(radius: 12))
+    }
+
+    @ViewBuilder private func section(_ title: String, _ list: [GHItem]) -> some View {
+        HStack {
+            sectionTitle(title)
+            Spacer()
+            Text("\(list.count)").font(mono(10)).foregroundColor(Theme.muted)
+        }
+        .padding(.top, 6)
+        if list.isEmpty {
+            Text(gh.loading ? "lettura…" : (scope == 0 ? "niente assegnato a te" : (scope == 1 ? "niente da rivedere" : "niente di aperto")))
+                .font(mono(10)).foregroundColor(Theme.muted)
+        }
+        ForEach(list) { GitHubRow(item: $0) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text("GitHub").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                if gh.connected {
+                    if gh.loading { ProgressView().controlSize(.small) }
+                    IconButton(symbol: "arrow.clockwise", help: "Aggiorna") { gh.refresh() }
+                    Menu {
+                        Button("Scollega GitHub") { gh.disconnect() }
+                    } label: { Text("⋯").font(mono(13)) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                }
+            }
+            if !gh.connected {
+                setup
+            } else {
+                Segments(items: [(2, "PR \(prs.count)"), (1, "Issue \(issues.count)"), (0, "Entrambe")], selection: $filter)
+                HStack(spacing: 6) {
+                    scopeChip(.assigned, "Assegnate a me")
+                    scopeChip(.review, "Da rivedere")
+                    scopeChip(.all, "Tutte")
+                }
+                TextField("filtra per titolo, repo o numero", text: $search)
+                    .textFieldStyle(.plain)
+                    .font(mono(11))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Theme.panel))
+                if let e = gh.error {
+                    Text(e).font(mono(10)).foregroundColor(Theme.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if filter != 1 {
+                            section("PR APERTE", prs)
+                        }
+                        if filter != 2 { section("ISSUE APERTE", issues) }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .onAppear { gh.refreshIfOld() }
+        .onReceive(timer) { _ in gh.refreshIfOld() }
+        .onReceive(NotificationCenter.default.publisher(for: Hub.homeOpened)) { _ in
+            // Dopo l'apertura, mai durante.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { gh.refreshIfOld() }
+        }
+    }
+}
+
+// MARK: - Interazioni comuni
+
+// Pulsante che reagisce: si schiarisce al passaggio e si abbassa appena al clic.
+struct SoftButton: ButtonStyle {
+    var tint: Color = .white
+    var filled = false
+
+    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration, tint: tint, filled: filled) }
+
+    private struct Face: View {
+        let configuration: ButtonStyleConfiguration
+        let tint: Color
+        let filled: Bool
+        @State private var hover = false
+        @Environment(\.isEnabled) private var enabled
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(filled ? .black : tint)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 7)
+                    .fill(filled ? tint.opacity(hover ? 1 : 0.88) : tint.opacity(hover ? 0.14 : 0.05)))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(tint.opacity(filled ? 0 : (hover ? 0.45 : 0.2)), lineWidth: 1))
+                .scaleEffect(configuration.isPressed ? 0.96 : 1)
+                .opacity(enabled ? 1 : 0.4)
+                .contentShape(Rectangle())
+                .onHover { hover = $0 }
+                .animation(.easeOut(duration: 0.12), value: hover)
+                .animation(.spring(response: 0.22, dampingFraction: 0.7), value: configuration.isPressed)
+        }
+    }
+}
+
+struct IconButton: View {
+    let symbol: String
+    var help = ""
+    var size: CGFloat = 12
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .medium))
+                .foregroundColor(hover ? .white : Theme.muted)
+                .frame(width: 26, height: 26)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(hover ? 0.1 : 0)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.12), value: hover)
+        .help(help)
+    }
+}
+
+// Superficie delle card: al passaggio si alza, con bordo più chiaro e ombra.
+struct CardSurface: ViewModifier {
+    var hover: Bool
+    var selected = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: 9).fill(Color(white: hover ? 0.135 : 0.095)))
+            .overlay(RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(selected ? Theme.lime.opacity(0.8) : Color(white: hover ? 0.32 : 0.15), lineWidth: 1)
+                .allowsHitTesting(false))
+            .shadow(color: .black.opacity(hover ? 0.55 : 0), radius: 8, y: 4)
+            .offset(y: hover ? -1 : 0)
+            .animation(.easeOut(duration: 0.14), value: hover)
+            .animation(.easeOut(duration: 0.14), value: selected)
+    }
+}
+
+struct HoverGlow: ViewModifier {
+    var radius: CGFloat = 6
+    @State private var hover = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: radius).fill(Color.white.opacity(hover ? 0.08 : 0)))
+            .onHover { hover = $0 }
+            .animation(.easeOut(duration: 0.12), value: hover)
+    }
+}
+
+// Selettore con l'evidenziatore che scorre.
+struct Segments: View {
+    let items: [(Int, String)]
+    @Binding var selection: Int
+    @Namespace private var space
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items, id: \.0) { item in
+                let on = item.0 == selection
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { selection = item.0 }
+                } label: {
+                    Text(item.1)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(on ? .white : Theme.muted)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity)
+                        .background {
+                            if on {
+                                RoundedRectangle(cornerRadius: 6).fill(Color(white: 0.2))
+                                    .matchedGeometryEffect(id: "on", in: space)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .modifier(HoverGlow())
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.07)))
+    }
+}
+
+// Bordo trascinabile fra dashboard e GitHub. Doppio clic: larghezza iniziale.
+struct ResizeHandle: View {
+    @Binding var width: Double
+    let range: ClosedRange<Double>
+    let initial: Double
+    @State private var start: Double?
+    @State private var hover = false
+
+    var body: some View {
+        let on = hover || start != nil
+        ZStack {
+            Rectangle().fill(Theme.line).frame(width: 1)
+            Capsule().fill(Theme.lime).frame(width: 3, height: on ? 56 : 24).opacity(on ? 1 : 0)
+        }
+        .frame(width: 11)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onHover { h in
+            hover = h
+            if h { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+        }
+        .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .onChanged { g in
+                let s = start ?? width
+                if start == nil { start = s }
+                width = min(max(s - Double(g.translation.width), range.lowerBound), range.upperBound)
+            }
+            .onEnded { _ in start = nil })
+        .onTapGesture(count: 2) { withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { width = initial } }
+        .animation(.easeOut(duration: 0.15), value: on)
+        .help("Trascina per ridimensionare · doppio clic per tornare alla misura iniziale")
+    }
+}
+
+// MARK: - Anteprima di issue e PR
+
+struct GHFile: Identifiable {
+    let name: String
+    let status: String
+    let additions: Int
+    let deletions: Int
+    let patch: String?
+    var id: String { name }
+}
+
+struct GHComment: Identifiable {
+    let id: Int
+    let author: String
+    let date: Date?
+    let body: String
+}
+
+struct GHDetail {
+    var title = ""
+    var state = "open"
+    var draft = false
+    var merged = false
+    var author = ""
+    var avatar: URL?
+    var created: Date?
+    var updated: Date?
+    var labels: [(String, String)] = []
+    var body = ""
+    var head = ""
+    var base = ""
+    var additions = 0
+    var deletions = 0
+    var changedFiles = 0
+    var commits = 0
+    var checksOK = 0
+    var checksBad = 0
+    var checksRunning = 0
+    var files: [GHFile] = []
+    var comments: [GHComment] = []
+    var commentCount = 0
+}
+
+// Quali voci mostrare: assegnate a me, da revisionare, tutte.
+enum GHScope: Int, CaseIterable {
+    case assigned, review, all
+
+    func contains(_ i: GHItem) -> Bool {
+        switch self {
+        case .assigned: return i.why.contains("assegnata a te")
+        case .review: return i.why.contains("da revisionare")
+        case .all: return true
+        }
+    }
+    static var current: GHScope { GHScope(rawValue: UserDefaults.standard.integer(forKey: "ghScope")) ?? .assigned }
+}
+
+extension GitHub {
+    func open(_ item: GHItem) {
+        preview = item
+        previewError = nil
+        detail = cache[item.key]
+        guard let token = Keychain.read() else { return }
+        let key = item.key
+        let repo = item.repo
+        let number = item.number.dropFirst()
+        let isPR = item.isPR
+        Task.detached(priority: .userInitiated) { [weak self] in
+            func get(_ path: String) async -> (Any?, Int) {
+                guard let u = URL(string: "https://api.github.com/repos/" + repo + path) else { return (nil, 0) }
+                var req = URLRequest(url: u)
+                req.timeoutInterval = 15
+                req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                req.setValue("Plancia", forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return (nil, 0) }
+                return (try? JSONSerialization.jsonObject(with: data), (resp as? HTTPURLResponse)?.statusCode ?? 0)
+            }
+            async let issueCall = get("/issues/\(number)")
+            async let commentsCall = get("/issues/\(number)/comments?per_page=50")
+            let (issueAny, code) = await issueCall
+            guard code == 200, let issue = issueAny as? [String: Any] else {
+                await MainActor.run {
+                    guard let self = self, self.preview?.key == key else { return }
+                    self.previewError = code == 0 ? "GitHub non risponde" : "GitHub ha risposto \(code)"
+                }
+                return
+            }
+            var d = GHDetail()
+            d.title = issue["title"] as? String ?? ""
+            d.state = issue["state"] as? String ?? "open"
+            d.body = issue["body"] as? String ?? ""
+            let user = issue["user"] as? [String: Any]
+            d.author = user?["login"] as? String ?? ""
+            d.avatar = (user?["avatar_url"] as? String).flatMap { URL(string: $0) }
+            d.created = (issue["created_at"] as? String).flatMap { Journal.parse($0) }
+            d.updated = (issue["updated_at"] as? String).flatMap { Journal.parse($0) }
+            d.commentCount = issue["comments"] as? Int ?? 0
+            for l in issue["labels"] as? [[String: Any]] ?? [] {
+                d.labels.append((l["name"] as? String ?? "", l["color"] as? String ?? "888888"))
+            }
+            for c in (await commentsCall).0 as? [[String: Any]] ?? [] {
+                d.comments.append(GHComment(id: c["id"] as? Int ?? 0,
+                                            author: (c["user"] as? [String: Any])?["login"] as? String ?? "",
+                                            date: (c["created_at"] as? String).flatMap { Journal.parse($0) },
+                                            body: c["body"] as? String ?? ""))
+            }
+            if isPR {
+                async let prCall = get("/pulls/\(number)")
+                async let filesCall = get("/pulls/\(number)/files?per_page=100")
+                if let pr = (await prCall).0 as? [String: Any] {
+                    d.draft = pr["draft"] as? Bool ?? false
+                    d.merged = pr["merged"] as? Bool ?? false
+                    d.additions = pr["additions"] as? Int ?? 0
+                    d.deletions = pr["deletions"] as? Int ?? 0
+                    d.changedFiles = pr["changed_files"] as? Int ?? 0
+                    d.commits = pr["commits"] as? Int ?? 0
+                    let head = pr["head"] as? [String: Any]
+                    d.head = head?["ref"] as? String ?? ""
+                    d.base = (pr["base"] as? [String: Any])?["ref"] as? String ?? ""
+                    if let sha = head?["sha"] as? String,
+                       let runs = ((await get("/commits/\(sha)/check-runs?per_page=100")).0 as? [String: Any])?["check_runs"] as? [[String: Any]] {
+                        for r in runs {
+                            if (r["status"] as? String) != "completed" { d.checksRunning += 1; continue }
+                            switch r["conclusion"] as? String ?? "" {
+                            case "success", "neutral", "skipped": d.checksOK += 1
+                            default: d.checksBad += 1
+                            }
+                        }
+                    }
+                }
+                for f in (await filesCall).0 as? [[String: Any]] ?? [] {
+                    d.files.append(GHFile(name: f["filename"] as? String ?? "", status: f["status"] as? String ?? "",
+                                          additions: f["additions"] as? Int ?? 0, deletions: f["deletions"] as? Int ?? 0,
+                                          patch: f["patch"] as? String))
+                }
+            }
+            let result = d
+            await MainActor.run {
+                guard let self = self else { return }
+                self.cache[key] = result
+                if self.preview?.key == key { self.detail = result }
+            }
+        }
+    }
+
+    func open(_ task: TaskItem) {
+        guard let key = task.ghKey, let url = task.url else { return }
+        if let it = items.first(where: { $0.key == key }) { open(it); return }
+        let repo = key.split(separator: "#").first.map(String.init) ?? ""
+        open(GHItem(key: key, title: task.title, url: url, repo: repo, isPR: task.isPR, draft: false, why: ""))
+    }
+
+    func closePreview() { preview = nil }
+
+    func step(_ delta: Int) {
+        guard let p = preview else { return }
+        let scope = GHScope.current
+        let list = items.filter { $0.isPR == p.isPR && scope.contains($0) }
+        guard let i = list.firstIndex(where: { $0.key == p.key }), list.indices.contains(i + delta) else { return }
+        open(list[i + delta])
+    }
+}
+
+private let agoFormatter: RelativeDateTimeFormatter = {
+    let f = RelativeDateTimeFormatter()
+    f.locale = Locale(identifier: "it_IT")
+    f.unitsStyle = .short
+    return f
+}()
+
+func ago(_ d: Date?) -> String {
+    guard let d = d else { return "" }
+    return agoFormatter.localizedString(for: d, relativeTo: Date())
+}
+
+// Markdown essenziale: titoli, elenchi, caselle, codice, citazioni, tabelle e testo formattato.
+enum MDBlock {
+    case heading(Int, String)
+    case paragraph(String)
+    case item(String, String, Int)      // segno, testo, rientro
+    case code(String)
+    case quote(String)
+    case table([[String]])
+    case rule
+
+    static func parse(_ source: String) -> [MDBlock] {
+        let clean = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "</?(details|summary|br|p|div|sub|sup|b|i|h[1-6])[^>]*>", with: "", options: .regularExpression)
+        var out: [MDBlock] = []
+        var para: [String] = []
+        var code: [String]?
+        var table: [[String]] = []
+
+        func flush() {
+            if !para.isEmpty { out.append(.paragraph(para.joined(separator: " "))); para = [] }
+            if !table.isEmpty { out.append(.table(table)); table = [] }
+        }
+
+        for line in clean.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("```") {
+                if let c = code {
+                    out.append(.code(c.joined(separator: "\n")))
+                    code = nil
+                } else {
+                    flush()
+                    code = []
+                }
+                continue
+            }
+            if code != nil { code?.append(line); continue }
+            if t.isEmpty { flush(); continue }
+            if t.hasPrefix("|") {
+                if !para.isEmpty { flush() }
+                let cells = t.trimmingCharacters(in: CharacterSet(charactersIn: "|")).components(separatedBy: "|")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                let divider = cells.allSatisfy { !$0.isEmpty && $0.allSatisfy { "-: ".contains($0) } }
+                if !divider { table.append(cells) }
+                continue
+            }
+            let hashes = t.prefix(while: { $0 == "#" }).count
+            if hashes > 0, hashes <= 6, t.dropFirst(hashes).first == " " {
+                flush()
+                out.append(.heading(hashes, String(t.dropFirst(hashes + 1))))
+                continue
+            }
+            if t == "---" || t == "***" { flush(); out.append(.rule); continue }
+            if t.hasPrefix(">") {
+                flush()
+                out.append(.quote(String(t.dropFirst()).trimmingCharacters(in: .whitespaces)))
+                continue
+            }
+            let indent = line.prefix(while: { $0 == " " || $0 == "\t" }).count / 2
+            if t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("+ ") {
+                flush()
+                let rest = String(t.dropFirst(2))
+                let low = rest.lowercased()
+                if low.hasPrefix("[x] ") { out.append(.item("☑", String(rest.dropFirst(4)), indent)) }
+                else if low.hasPrefix("[ ] ") { out.append(.item("☐", String(rest.dropFirst(4)), indent)) }
+                else { out.append(.item("•", rest, indent)) }
+                continue
+            }
+            let digits = t.prefix(while: { $0.isNumber })
+            if !digits.isEmpty, t.dropFirst(digits.count).hasPrefix(". ") {
+                flush()
+                out.append(.item(String(digits) + ".", String(t.dropFirst(digits.count + 2)), indent))
+                continue
+            }
+            para.append(t)
+        }
+        if let c = code { out.append(.code(c.joined(separator: "\n"))) }
+        flush()
+        return out
+    }
+}
+
+struct MarkdownView: View {
+    let blocks: [MDBlock]
+
+    init(_ source: String) { blocks = MDBlock.parse(source) }
+
+    private func inline(_ s: String) -> Text {
+        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        if let a = try? AttributedString(markdown: s, options: opts) { return Text(a) }
+        return Text(s)
+    }
+
+    @ViewBuilder private func view(_ b: MDBlock) -> some View {
+        switch b {
+        case .heading(let n, let s):
+            inline(s).font(.system(size: n <= 1 ? 17 : (n == 2 ? 15 : 13), weight: .semibold)).padding(.top, 6)
+        case .paragraph(let s):
+            inline(s).font(.system(size: 13)).lineSpacing(3)
+        case .item(let mark, let s, let indent):
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(mark).font(.system(size: 13)).foregroundColor(mark == "☑" ? Theme.lime : Theme.muted)
+                inline(s).font(.system(size: 13)).lineSpacing(3)
+            }
+            .padding(.leading, CGFloat(indent) * 16)
+        case .code(let s):
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(s).font(mono(11)).padding(12)
+            }
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.09)))
+        case .quote(let s):
+            HStack(spacing: 10) {
+                Rectangle().fill(Theme.border).frame(width: 3)
+                inline(s).font(.system(size: 13)).foregroundColor(Theme.muted)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        case .table(let rows):
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(rows.indices, id: \.self) { i in
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(rows[i].indices, id: \.self) { j in
+                            inline(rows[i][j]).font(.system(size: 12, weight: i == 0 ? .semibold : .regular))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    Rectangle().fill(Theme.line).frame(height: 1)
+                }
+            }
+        case .rule:
+            Rectangle().fill(Theme.border).frame(height: 1)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(blocks.indices, id: \.self) { i in view(blocks[i]) }
+        }
+        .foregroundColor(Color(white: 0.9))
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct FileRow: View {
+    let file: GHFile
+    @State private var open = false
+
+    private func color(_ line: String) -> Color {
+        if line.hasPrefix("@@") { return GHBadge.issueColor }
+        if line.hasPrefix("+") { return Theme.green }
+        if line.hasPrefix("-") { return Theme.red }
+        return Theme.muted
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) { open.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(open ? 90 : 0)).foregroundColor(Theme.muted)
+                    Text(file.name).font(mono(11)).foregroundColor(.white).lineLimit(1).truncationMode(.head)
+                    Spacer(minLength: 8)
+                    Text("+\(file.additions)").font(mono(10)).foregroundColor(Theme.green)
+                    Text("−\(file.deletions)").font(mono(10)).foregroundColor(Theme.red)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .modifier(HoverGlow())
+            if open {
+                if let p = file.patch {
+                    let lines = p.components(separatedBy: "\n")
+                    ScrollView(.horizontal) {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(lines.prefix(400).indices, id: \.self) { i in
+                                Text(lines[i].isEmpty ? " " : lines[i]).font(mono(11)).foregroundColor(color(lines[i])).fixedSize()
+                            }
+                            if lines.count > 400 {
+                                Text("… altre \(lines.count - 400) righe su GitHub").font(mono(10)).foregroundColor(Theme.muted)
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.08)))
+                    .padding(.vertical, 4)
+                } else {
+                    Text("File binario o troppo grande: si vede solo su GitHub.")
+                        .font(.system(size: 11)).foregroundColor(Theme.muted).padding(8)
+                }
+            }
+        }
+    }
+}
+
+struct GitHubPreview: View {
+    let item: GHItem
+    @EnvironmentObject var gh: GitHub
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var hub: Hub
+    @State private var tab = 0
+
+    private var stateText: (String, Color) {
+        guard let d = gh.detail else { return ("", Theme.muted) }
+        if d.merged { return ("Mergiata", Color(red: 0.67, green: 0.50, blue: 1.0)) }
+        if d.state == "closed" { return ("Chiusa", Theme.red) }
+        return (d.draft ? "Bozza" : "Aperta", d.draft ? Theme.muted : GHBadge.prColor)
+    }
+
+    private func labelColor(_ hex: String) -> Color {
+        let v = Int(hex, radix: 16) ?? 0x888888
+        return Color(red: Double((v >> 16) & 255) / 255, green: Double((v >> 8) & 255) / 255, blue: Double(v & 255) / 255)
+    }
+
+    private var task: TaskItem? { store.data.tasks.first(where: { $0.ghKey == item.key }) }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                GHBadge(isPR: item.isPR, draft: item.draft)
+                Text(item.repo + " " + item.number).font(mono(11)).foregroundColor(Theme.muted).lineLimit(1)
+                if !stateText.0.isEmpty { Text(stateText.0).font(.system(size: 11, weight: .medium)).foregroundColor(stateText.1) }
+                Spacer()
+                IconButton(symbol: "chevron.up", help: "Precedente") { gh.step(-1) }
+                IconButton(symbol: "chevron.down", help: "Successiva") { gh.step(1) }
+                IconButton(symbol: "xmark", help: "Chiudi (Esc)") { gh.closePreview() }
+            }
+            Text(gh.detail?.title ?? item.title)
+                .font(.system(size: 19, weight: .semibold))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let d = gh.detail {
+                HStack(spacing: 8) {
+                    AsyncImage(url: d.avatar) { $0.resizable() } placeholder: { Color(white: 0.15) }
+                        .frame(width: 18, height: 18).clipShape(Circle())
+                    Text(d.author).font(.system(size: 12, weight: .medium))
+                    Text("aperta \(ago(d.created)) · aggiornata \(ago(d.updated))")
+                        .font(.system(size: 11)).foregroundColor(Theme.muted).lineLimit(1)
+                }
+                if !d.labels.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(d.labels.indices, id: \.self) { i in
+                                HStack(spacing: 5) {
+                                    Circle().fill(labelColor(d.labels[i].1)).frame(width: 7, height: 7)
+                                    Text(d.labels[i].0).font(.system(size: 11))
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
+                            }
+                        }
+                    }
+                }
+                if item.isPR { prSummary(d) }
+            }
+            actions
+        }
+    }
+
+    @ViewBuilder private func prSummary(_ d: GHDetail) -> some View {
+        Text(d.head + "  →  " + d.base).font(mono(11)).foregroundColor(Theme.muted).lineLimit(1).truncationMode(.middle)
+        HStack(spacing: 14) {
+            Text("+\(d.additions)").foregroundColor(Theme.green)
+            Text("−\(d.deletions)").foregroundColor(Theme.red)
+            Text("\(d.changedFiles) file · \(d.commits) commit").foregroundColor(Theme.muted)
+            if d.checksBad > 0 {
+                Text("✗ \(d.checksBad) controlli falliti").foregroundColor(Theme.red)
+            } else if d.checksRunning > 0 {
+                Text("● \(d.checksRunning) controlli in corso").foregroundColor(Theme.amber)
+            } else if d.checksOK > 0 {
+                Text("✓ controlli ok").foregroundColor(Theme.green)
+            }
+        }
+        .font(mono(11))
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if let t = task {
+                ForEach(TaskState.allCases, id: \.self) { st in
+                    Button(st.title) { store.setState(t.id, st) }
+                        .buttonStyle(SoftButton(tint: t.state == st ? Theme.lime : .white, filled: t.state == st))
+                }
+            } else {
+                Button("Aggiungi a Da fare") { store.addGitHub([item]) }
+                    .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
+                Button("In corso") { store.addGitHub([item], state: .doing) }
+                    .buttonStyle(SoftButton())
+            }
+            Spacer()
+            if let t = task, store.running.contains(t.id) {
+                Text("Codex al lavoro…").font(.system(size: 12)).foregroundColor(Theme.amber)
+            } else {
+                Button(task != nil && hub.lookingFor == task?.id ? "Cerco la cartella…" : "Fai lavorare Codex") {
+                    if task == nil { store.addGitHub([item]) }
+                    if let t = task { hub.runTask(t) }
+                }
+                .buttonStyle(SoftButton(tint: Kind.codex.color))
+            }
+            Button("Apri su GitHub ↗") { if let u = URL(string: item.url) { NSWorkspace.shared.open(u) } }
+                .buttonStyle(SoftButton())
+        }
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder private func content(_ d: GHDetail) -> some View {
+        if tab == 1 {
+            if d.files.isEmpty { Text("Nessun file").foregroundColor(Theme.muted) }
+            ForEach(d.files) { FileRow(file: $0) }
+            if d.changedFiles > d.files.count {
+                Text("Mostrati i primi \(d.files.count) file su \(d.changedFiles).").font(.system(size: 11)).foregroundColor(Theme.muted)
+            }
+        } else if tab == 2 {
+            if d.comments.isEmpty { Text("Nessun commento").font(.system(size: 12)).foregroundColor(Theme.muted) }
+            ForEach(d.comments) { c in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(c.author).font(.system(size: 12, weight: .semibold))
+                        Text(ago(c.date)).font(.system(size: 11)).foregroundColor(Theme.muted)
+                    }
+                    MarkdownView(c.body)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.075)))
+            }
+            if d.commentCount > d.comments.count {
+                Text("Mostrati i primi \(d.comments.count) commenti su \(d.commentCount).").font(.system(size: 11)).foregroundColor(Theme.muted)
+            }
+        } else if d.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text("Senza descrizione").font(.system(size: 12)).foregroundColor(Theme.muted)
+        } else {
+            MarkdownView(d.body)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header.padding(20)
+            Rectangle().fill(Theme.line).frame(height: 1)
+            if let d = gh.detail {
+                Segments(items: item.isPR
+                         ? [(0, "Descrizione"), (1, "File \(d.changedFiles)"), (2, "Commenti \(d.commentCount)")]
+                         : [(0, "Descrizione"), (2, "Commenti \(d.commentCount)")], selection: $tab)
+                    .frame(maxWidth: 340)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) { content(d) }
+                        .padding(20)
+                }
+                .id(item.key + "\(tab)")
+            } else {
+                VStack(spacing: 10) {
+                    if let e = gh.previewError {
+                        Text(e).font(.system(size: 12)).foregroundColor(Theme.amber)
+                        Button("Riprova") { gh.open(item) }.buttonStyle(SoftButton())
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(white: 0.045))
+        .overlay(alignment: .leading) { Rectangle().fill(Theme.border).frame(width: 1) }
+        .background(Button("") { gh.closePreview() }.keyboardShortcut(.cancelAction).opacity(0))
+        .onChange(of: item.key) { _ in tab = 0 }
+    }
+}
+
+// MARK: - Esporta to-do e fatto
+
+extension Store {
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    func exportMarkdown() -> String {
+        let now = Store.stamp.string(from: Date())
+        var out = "# Plancia · export \(now)\n"
+        func line(_ t: TaskItem, done: Bool) -> String {
+            var s = "- [\(done ? "x" : " ")] \(t.title)"
+            if let p = projectName(t.projectID) { s += " · \(p)" }
+            if let k = t.ghKey { s += " · \(t.isPR ? "PR" : "issue") \(k)" }
+            if let u = t.url { s += " <\(u)>" }
+            if done, let d = t.doneAt { s += " · completato \(Store.stamp.string(from: d))" }
+            else { s += " · creato \(Store.stamp.string(from: t.created))" }
+            return s
+        }
+        for st in [TaskState.doing, .todo] {
+            let list = data.tasks.filter { $0.state == st }.sorted { $0.created < $1.created }
+            out += "\n## \(st.title) (\(list.count))\n"
+            out += list.isEmpty ? "_niente_\n" : list.map { line($0, done: false) }.joined(separator: "\n") + "\n"
+        }
+        let done = data.tasks.filter { $0.state == .done }.sorted { ($0.doneAt ?? .distantPast) > ($1.doneAt ?? .distantPast) }
+        out += "\n## Fatto (\(done.count))\n"
+        out += done.isEmpty ? "_niente_\n" : done.map { line($0, done: true) }.joined(separator: "\n") + "\n"
+        return out
+    }
+
+    func exportJSON() -> String {
+        let iso = ISO8601DateFormatter()
+        let rows: [[String: Any]] = data.tasks.map { t in
+            var r: [String: Any] = ["title": t.title, "state": t.state.rawValue, "created": iso.string(from: t.created)]
+            if let p = projectName(t.projectID) { r["project"] = p }
+            if let d = t.doneAt { r["doneAt"] = iso.string(from: d) }
+            if let k = t.ghKey { r["github"] = k }
+            if let u = t.url { r["url"] = u }
+            return r
+        }
+        let obj: [String: Any] = ["exportedAt": iso.string(from: Date()), "tasks": rows]
+        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return "{}" }
+        return String(decoding: d, as: UTF8.self)
+    }
+}
+
+struct ExportMenu: View {
+    @EnvironmentObject var store: Store
+
+    private func copy(_ s: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s, forType: .string)
+    }
+
+    private func save(_ s: String, ext: String) {
+        let p = NSSavePanel()
+        p.nameFieldStringValue = "plancia-" + dayKey(Date()) + "." + ext
+        p.begin { r in
+            if r == .OK, let u = p.url { try? s.write(to: u, atomically: true, encoding: .utf8) }
+        }
+    }
+
+    var body: some View {
+        Menu {
+            Button("Copia come Markdown") { copy(store.exportMarkdown()) }
+            Button("Copia come JSON") { copy(store.exportJSON()) }
+            Divider()
+            Button("Salva Markdown…") { save(store.exportMarkdown(), ext: "md") }
+            Button("Salva JSON…") { save(store.exportJSON(), ext: "json") }
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(Color(white: 0.85))
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .modifier(HoverGlow())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Esporta i compiti")
+    }
+}
+
+// MARK: ricerca rapida (⌘K)
+
+struct SearchView: View {
+    @EnvironmentObject var hub: Hub
+    @EnvironmentObject var store: Store
+    @State private var query = ""
+    @FocusState private var focused: Bool
+
+    private func allHits() -> [SearchHit] {
+        var all: [SearchHit] = []
+        all.append(SearchHit(glyph: "◆", title: "La mia", subtitle: "dashboard") { hub.select(nil) })
+        for inst in hub.instances {
+            all.append(SearchHit(glyph: inst.glyph, title: inst.title, subtitle: inst.displayName) { hub.select(inst.id) })
+        }
+        for p in store.data.projects {
+            all.append(SearchHit(glyph: "▤", title: p.name, subtitle: "progetto") {
+                hub.select(nil)
+                store.selectedProject = p.id
+            })
+        }
+        for t in store.data.tasks {
+            all.append(SearchHit(glyph: t.state == .done ? "☑" : "☐", title: t.title,
+                                 subtitle: store.projectName(t.projectID) ?? "compito") {
+                hub.select(nil)
+                store.selectedProject = t.projectID
+            })
+        }
+        all.append(SearchHit(glyph: "+", title: "Aggiungi app…", subtitle: "azione") { hub.addApp() })
+        all.append(SearchHit(glyph: "+", title: "Nuovo profilo Codex", subtitle: "azione") { hub.add(.codex) })
+        all.append(SearchHit(glyph: "+", title: "Nuovo profilo Claude", subtitle: "azione") { hub.add(.claude) })
+        all.append(SearchHit(glyph: "⇄", title: "Sposta sullo schermo successivo", subtitle: "azione") { hub.moveToNextScreen() })
+        return all
+    }
+
+    private var hits: [SearchHit] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let all = allHits()
+        if q.isEmpty { return Array(all.prefix(8)) }
+        let found = all.filter { ($0.title + " " + $0.subtitle).lowercased().contains(q) }
+        return Array(found.prefix(8))
+    }
+
+    private func close() { hub.showSearch = false }
+
+    var body: some View {
+        let list = hits
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.5)
+                .onTapGesture { close() }
+            VStack(spacing: 0) {
+                TextField("cerca un tab, un progetto, un compito…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(mono(14))
+                    .padding(16)
+                    .focused($focused)
+                    .onSubmit {
+                        if let h = list.first {
+                            close()
+                            h.run()
+                        }
+                    }
+                Rectangle().fill(Theme.line).frame(height: 1)
+                ForEach(list) { h in
+                    Button {
+                        close()
+                        h.run()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(h.glyph).font(mono(12)).foregroundColor(Theme.lime).frame(width: 24)
+                            Text(h.title).font(.system(size: 13)).lineLimit(1)
+                            Spacer()
+                            Text(h.subtitle).font(mono(10)).foregroundColor(Theme.muted).lineLimit(1)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if list.isEmpty {
+                    Text("Nessun risultato.").font(mono(11)).foregroundColor(Theme.muted).padding(16)
+                }
+            }
+            .frame(width: 540)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.075)))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border, lineWidth: 1))
+            .padding(.top, 110)
+            .onExitCommand { close() }
+        }
+        .onAppear { focused = true }
+    }
+}
+
+// MARK: barra in basso: server attivi
+
+struct ServerRow: View {
+    let s: ServerInfo
+    @EnvironmentObject var hub: Hub
+    @EnvironmentObject var store: Store
+    @State private var hover = false
+
+    private var owner: Instance? { hub.instances.first(where: { $0.id == s.ownerID }) }
+
+    private var age: String {
+        s.age >= 86400 ? "\(s.age / 86400) g" : (s.age >= 3600 ? "\(s.age / 3600) h" : "\(max(1, s.age / 60)) min")
+    }
+
+    private var status: (String, Color) {
+        if s.clients > 0 { return (s.clients == 1 ? "1 connessione" : "\(s.clients) connessioni", Theme.green) }
+        if let r = s.reason { return (r.text, Theme.amber) }
+        return ("in attesa", Theme.muted)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                if let p = s.ports.first, let u = URL(string: "http://localhost:\(p)") { NSWorkspace.shared.open(u) }
+            } label: {
+                Text(verbatim: s.ports.first.map { ":" + String($0) } ?? "—")
+                    .font(mono(12, .medium))
+                    .foregroundColor(.white)
+                    .frame(width: 58)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(white: 0.16)))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(s.ports.count > 1 ? "Apri nel browser · porte " + s.ports.map(String.init).joined(separator: ", ") : "Apri nel browser")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    if let pr = store.data.projects.first(where: { $0.name.lowercased() == s.project.lowercased() }) {
+                        ProjectIcon(project: pr, size: 15)
+                    }
+                    Text(s.project).font(.system(size: 13, weight: .medium)).lineLimit(1).help(s.cwd)
+                }
+                HStack(spacing: 5) {
+                    Circle().fill(status.1).frame(width: 6, height: 6)
+                    Text(status.0).foregroundColor(status.1 == Theme.muted ? Theme.muted : status.1)
+                    Text("· \(s.command) · da \(age)").foregroundColor(Theme.muted)
+                }
+                .font(.system(size: 11))
+                .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            if let o = owner {
+                Text(o.glyph).font(mono(10)).foregroundColor(o.color).help(o.title + " " + o.displayName)
+            }
+            Text(fmtMB(s.rssMB)).font(mono(11)).foregroundColor(Theme.muted).frame(width: 62, alignment: .trailing)
+            IconButton(symbol: "xmark", help: "Chiudi questo server", size: 10) { hub.closeServers([s], ask: s.clients > 0) }
+                .opacity(hover ? 1 : 0.35)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(hover ? 0.06 : 0)))
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.12), value: hover)
+    }
+}
+
+struct ServersPanel: View {
+    @EnvironmentObject var hub: Hub
+
+    @ViewBuilder private func group(_ title: String, _ list: [ServerInfo]) -> some View {
+        if !list.isEmpty {
+            HStack {
+                Text(title).font(.system(size: 11, weight: .medium)).foregroundColor(Theme.muted)
+                Spacer()
+                Text("\(list.count)").font(mono(10)).foregroundColor(Theme.muted)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            ForEach(list.sorted { $0.rssMB > $1.rssMB }) { ServerRow(s: $0) }
+        }
+    }
+
+    var body: some View {
+        let total = hub.servers.reduce(0.0) { $0 + $1.rssMB }
+        let useless = hub.suggested
+        let freed = useless.reduce(0.0) { $0 + $1.rssMB }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Server locali").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                if !hub.servers.isEmpty {
+                    Text("\(hub.servers.count) \(hub.servers.count == 1 ? "aperto" : "aperti") · \(fmtMB(total))").font(.system(size: 12)).foregroundColor(Theme.muted)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            if hub.servers.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "server.rack").font(.system(size: 22)).foregroundColor(Color(white: 0.35))
+                    Text("Nessun server aperto").font(.system(size: 13, weight: .medium))
+                    Text("Quelli avviati da Codex e dalle altre app compaiono qui.")
+                        .font(.system(size: 11)).foregroundColor(Theme.muted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 26)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        group("Si possono chiudere", useless)
+                        group("In uso", hub.servers.filter { $0.reason == nil })
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .frame(maxHeight: 360)
+                .fixedSize(horizontal: false, vertical: hub.servers.count < 6)
+            }
+
+            Rectangle().fill(Color(white: 0.16)).frame(height: 1).padding(.top, 10)
+            HStack(spacing: 10) {
+                Toggle(isOn: $hub.autoClean) {
+                    Text("Pulizia automatica").font(.system(size: 12))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Theme.lime)
+                .help("Quando la RAM è sotto pressione chiude da solo i server orfani o doppi, mai quelli con una connessione.")
+                Spacer()
+                if !useless.isEmpty {
+                    Button("Chiudi \(useless.count) · libera \(fmtMB(freed))") { hub.closeServers(useless, ask: true) }
+                        .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 460)
+    }
+}
+
+// In basso: server a sinistra, RAM a destra.
+struct BottomBar: View {
+    @EnvironmentObject var hub: Hub
+
+    var body: some View {
+        let n = hub.suggested.count
+        let empty = hub.servers.isEmpty
+        HStack(spacing: 12) {
+            Button { hub.panel = hub.panel == "server" ? nil : "server" } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "server.rack").font(.system(size: 11, weight: .medium))
+                        .foregroundColor(empty ? Theme.muted : (n > 0 ? Theme.amber : Theme.green))
+                    Text(empty ? "Nessun server" : "\(hub.servers.count) server")
+                        .foregroundColor(empty ? Theme.muted : .white)
+                    if n > 0 { Text("\(n) da chiudere").foregroundColor(Theme.amber) }
+                }
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .modifier(HoverGlow())
+            .popover(isPresented: hub.panelBinding("server"), arrowEdge: .top) {
+                ServersPanel().environmentObject(hub).environmentObject(hub.store).modifier(FloatingPanel())
+            }
+            Spacer(minLength: 12)
+            RamWidget()
+        }
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.bar)
+        .foregroundColor(.white)
+    }
+}
+
+struct WindowAccessor: NSViewRepresentable {
+    let onWindow: (NSWindow) -> Void
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        DispatchQueue.main.async { if let w = v.window { onWindow(w) } }
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+struct HoleShape: Shape {
+    let hole: CGRect?
+    func path(in rect: CGRect) -> Path {
+        var p = Path(rect)
+        if let h = hole { p.addRoundedRect(in: h, cornerSize: CGSize(width: 18, height: 18), style: .continuous) }
+        return p
+    }
+}
+
+// Una sola finestra: barra alta, centro (dashboard oppure la finestra reale), barra bassa.
+struct RootView: View {
+    @EnvironmentObject var hub: Hub
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BarView().frame(height: hub.topHeight)
+            ZStack {
+                // Sempre montata: aprirla vuol dire solo mostrarla, non ricostruirla.
+                let home = hub.activeID == nil
+                HomeView()
+                    .opacity(home ? 1 : 0)
+                    .allowsHitTesting(home)
+                    .accessibilityHidden(!home)
+                if !home {
+                    BackdropView()
+                        .mask { HoleShape(hole: hub.hole).fill(style: FillStyle(eoFill: true)) }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            BottomBar().frame(height: hub.bottomHeight)
+        }
+        .overlay {
+            if hub.showSearch { SearchView() }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+@main
+struct PlanciaApp: App {
+    @StateObject private var hub = Hub()
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(hub)
+                .environmentObject(hub.store)
+                .environmentObject(hub.gh)
+                .background(WindowAccessor { hub.configure($0) })
+                .preferredColorScheme(.dark)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandMenu("Scrivania") {
+                ForEach(hub.desks) { d in
+                    ForEach(d.desks) { k in
+                        if k.number < 10 {
+                            Button("Sposta su Scrivania \(k.number)") { hub.move(to: k, on: d) }
+                                .keyboardShortcut(KeyEquivalent(Character(String(k.number))), modifiers: [.control, .command])
+                        } else {
+                            Button("Sposta su Scrivania \(k.number)") { hub.move(to: k, on: d) }
+                        }
+                    }
+                }
+            }
+            CommandGroup(replacing: .newItem) {
+                Button("Cerca…") { hub.openSearch() }.keyboardShortcut("k")
+                Button("Aggiungi app…") { hub.addApp() }.keyboardShortcut("t")
+                Button("Sposta sullo schermo successivo") { hub.moveToNextScreen() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                Divider()
+                Button("La mia") { hub.selectIndex(0) }.keyboardShortcut("1")
+                Button("Tab 2") { hub.selectIndex(1) }.keyboardShortcut("2")
+                Button("Tab 3") { hub.selectIndex(2) }.keyboardShortcut("3")
+                Button("Tab 4") { hub.selectIndex(3) }.keyboardShortcut("4")
+                Button("Tab 5") { hub.selectIndex(4) }.keyboardShortcut("5")
+                Button("Tab 6") { hub.selectIndex(5) }.keyboardShortcut("6")
+                Button("Tab 7") { hub.selectIndex(6) }.keyboardShortcut("7")
+                Button("Tab 8") { hub.selectIndex(7) }.keyboardShortcut("8")
+                Button("Tab 9") { hub.selectIndex(8) }.keyboardShortcut("9")
+            }
+        }
+    }
+}
+
+extension CodexUsage {
+    // Fa lavorare Codex su un compito, dentro la cartella del progetto (scrittura permessa solo lì).
+    static func run(bin: String, home: String, cwd: String, prompt: String, timeout: TimeInterval = 1800) -> String? {
+        let out = NSTemporaryDirectory() + "plancia-run-" + UUID().uuidString + ".txt"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write",
+                       "--output-last-message", out, prompt]
+        var env = ProcessInfo.processInfo.environment
+        env["CODEX_HOME"] = home
+        p.environment = env
+        p.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        do { try p.run() } catch { return nil }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            return nil
+        }
+        defer { try? FileManager.default.removeItem(atPath: out) }
+        guard p.terminationStatus == 0,
+              let s = try? String(contentsOfFile: out, encoding: .utf8) else { return nil }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+struct RamAdvice: Equatable {
+    let id: UUID
+    let text: String
+}
+
+struct SearchHit: Identifiable {
+    let id = UUID()
+    let glyph: String
+    let title: String
+    let subtitle: String
+    let run: () -> Void
+}
