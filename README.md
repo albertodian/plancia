@@ -55,13 +55,22 @@ This runs locally and uses no credit. Optionally, a model can title chats and ju
 
 ## Handing off work
 
-Write a job in the top field and press **Affida**, or use the same button on a card.
+Write a job in the top field and press **Affida**, or use the same button on a card. Plancia proposes Codex or Claude based on the shares you set for each kind of work, your own rules and the remaining limits.
 
-- **Who does it.** For each kind of work (design, development, review, other) you set how much goes to Claude and how much to Codex. You can add rules in your own words. If you change the proposal, Plancia takes that into account next time.
-- **Where it runs.** In a separate git worktree under `~/Library/Application Support/Hub/worktrees`, on a new `plancia/...` branch. Your files and current branch are not touched. Reviews can't edit files.
-- **What you get.** A summary and the diff. You can ask the other agent to review it, or push the branch and open the pull request page. Nothing is pushed or merged on its own.
+- **In the app (default).** Opens a new chat in the Codex or Claude tab, in the right project, with the request already typed. You press Return and follow it there. It works on the project folder you have open.
+- **In the background.** Runs without a chat, in a separate git worktree under `~/Library/Application Support/Hub/worktrees` and on a new `plancia/...` branch. You get a summary and the diff, and can ask the other agent for a review or push the branch.
 
-Plancia launches the official `codex` and `claude` command-line tools with your own sign-in, so jobs count toward your plan limits. Check that this use fits your provider's current terms; they can change. Codex runs in its own sandbox. Claude Code can edit files in the worktree and run your project's test and package scripts, without a sandbox.
+### Combos
+
+A combo is a sequence of steps shared by the two agents, for example *Codex builds, Claude reviews, Codex finishes*. The chat opens in the agent that does the first step. When it needs the other one, it calls it and gets the answer back in the same chat. You can edit combos and create new ones in the settings.
+
+To allow this, turn on **Codex e Claude si chiamano a vicenda**, then reopen both apps. Plancia adds itself as a local MCP server named `plancia`: a marked block in Codex's `config.toml`, with a backup of the original, and a user-level entry in Claude Code. Turning it off removes both.
+
+The agent that gets called runs without asking you for confirmation. Codex keeps its own sandbox. Claude Code has none: when a step allows changes, it can edit files in the project and run its test and package scripts. An agent that was called can't call back.
+
+### Terms
+
+Plancia launches the official `codex` and `claude` command-line tools with your own sign-in, so this work counts toward your plan limits. Check that this use fits your provider's current terms; they can change.
 
 ## Good to know
 

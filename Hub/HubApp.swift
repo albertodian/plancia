@@ -695,6 +695,7 @@ struct TaskItem: Identifiable, Codable, Equatable {
     var aiAt: Date?
     var aiDone: Bool?
     var work: Work?            // lavoro affidato dalla regia
+    var pending: String?       // inizio della richiesta aperta in un'app: serve a riconoscere la chat quando parte
     var isPR: Bool { url?.contains("/pull/") ?? false }
 }
 
@@ -1205,6 +1206,13 @@ final class Hub: ObservableObject {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refreshDesks() }
+        // Se Plancia si è spostata, il ponte va riscritto con il nuovo percorso.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            let exe = Bundle.main.executablePath
+            guard Bridge.on, UserDefaults.standard.string(forKey: "bridge.exe") != exe else { return }
+            self?.setBridgeQuietly()
+            UserDefaults.standard.set(exe, forKey: "bridge.exe")
+        }
         StallWatch.start()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -2244,6 +2252,41 @@ final class Hub: ObservableObject {
         a.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
         a.runModal()
+    }
+
+    func notify(_ title: String, _ text: String) { info(title, text) }
+
+    // Attiva o toglie il ponte fra Codex e Claude Code.
+    func setBridge(_ on: Bool, _ done: @escaping (String?) -> Void) {
+        var homes = instances.filter { $0.kind == .codex }.map { codexHome($0) }
+        let normal = NSHomeDirectory() + "/.codex"
+        if !homes.contains(normal) { homes.append(normal) }
+        let env = instances.first(where: { $0.kind == .claude }).map { claudeEnv($0) } ?? [:]
+        DispatchQueue.global(qos: .userInitiated).async {
+            var problem: String?
+            if on { problem = Bridge.install(codexHomes: homes, claudeDir: env["CLAUDE_CONFIG_DIR"], claudeEnv: env) }
+            else { Bridge.uninstall(codexHomes: homes, claudeEnv: env) }
+            DispatchQueue.main.async { [weak self] in
+                UserDefaults.standard.set(on && problem == nil, forKey: "bridge.on")
+                done(problem)
+                if on && problem == nil { self?.offerRestart() }
+            }
+        }
+    }
+
+    private func setBridgeQuietly() {
+        var homes = instances.filter { $0.kind == .codex }.map { codexHome($0) }
+        let normal = NSHomeDirectory() + "/.codex"
+        if !homes.contains(normal) { homes.append(normal) }
+        let env = instances.first(where: { $0.kind == .claude }).map { claudeEnv($0) } ?? [:]
+        DispatchQueue.global(qos: .utility).async { _ = Bridge.install(codexHomes: homes, claudeDir: env["CLAUDE_CONFIG_DIR"], claudeEnv: env) }
+    }
+
+    // Le app leggono gli strumenti all'avvio.
+    private func offerRestart() {
+        let open = instances.filter { ($0.kind == .codex || $0.kind == .claude) && $0.app != nil }
+        guard !open.isEmpty else { return }
+        info("Combo attivate", "Codex e Claude vedono il nuovo strumento dal prossimo avvio. Quando non stanno lavorando, chiudi e riapri le loro tab.")
     }
 
     func showResult(_ t: TaskItem) {
@@ -5754,7 +5797,7 @@ enum ChatReader {
         return c
     }
 
-    private static func repo(_ cwd: String) -> String? {
+    static func repo(_ cwd: String) -> String? {
         if let r = repos[cwd] { return r }
         let r = WorkFolders.root(of: cwd).flatMap { WorkFolders.remote(of: $0) }
         repos[cwd] = .some(r)
@@ -5951,12 +5994,13 @@ final class Tracker {
         queue.async { [weak self] in
             let t0 = Date()
             let list = ChatReader.collect(codexHomes: homes.sorted(), since: since)
+            let traces = Bridge.traces().map { t -> Bridge.Trace in var x = t; x.repo = ChatReader.repo(t.cwd); return x }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             if ms > 300 { print("[lavagna] lettura in", ms, "ms") }
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.busy = false
-                self.apply(list)
+                self.apply(list, traces: traces)
             }
         }
     }
@@ -6004,7 +6048,7 @@ final class Tracker {
         return t.count > 90 ? String(t.prefix(88)) + "…" : t
     }
 
-    private func apply(_ list: [ChatInfo]) {
+    private func apply(_ list: [ChatInfo], traces: [Bridge.Trace]) {
         guard let hub = hub else { return }
         let store = hub.store, gh = hub.gh
         let now = Date()
@@ -6071,6 +6115,7 @@ final class Tracker {
                     at = tasks.firstIndex(where: { $0.id == keep })
                 }
             }
+            if at == nil { at = tasks.firstIndex(where: { t in t.pending.map { !$0.isEmpty && c.first.hasPrefix($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? false }) }
             if at == nil, let r = c.repo, let b = c.branch, !["main", "master", "develop", "dev"].contains(b) {
                 at = tasks.firstIndex(where: { $0.repo == r && $0.branch == b })
             }
@@ -6087,6 +6132,7 @@ final class Tracker {
                 if let k = key, let i = items[k] { tasks[n].ghKey = k; tasks[n].url = i.url; tasks[n].title = i.title }
                 else if tasks[n].aiAt == nil, tasks[n].sessions?.first == c.id, c.title != nil { tasks[n].title = Tracker.short(c) }
             }
+            if tasks[n].pending != nil { tasks[n].pending = nil }
             if tasks[n].sessions?.contains(c.id) != true { tasks[n].sessions = (tasks[n].sessions ?? []) + [c.id] }
             if tasks[n].agents?.contains(c.agent) != true { tasks[n].agents = ((tasks[n].agents ?? []) + [c.agent]).sorted(by: >) }
             if tasks[n].repo == nil { tasks[n].repo = c.repo }
@@ -6102,6 +6148,12 @@ final class Tracker {
                 if let g = tasks[n].groupID, waiting.contains(g.uuidString) { tasks[n].groupID = nil }
             }
             if c.busy && live[tasks[n].id]?.contains(c.agent) != true { live[tasks[n].id, default: []].append(c.agent) }
+            // Chi è stato chiamato da questa chat attraverso il ponte.
+            for t in traces where t.agent != c.agent && t.start <= c.last.addingTimeInterval(1800) && t.start >= c.last.addingTimeInterval(-7200) {
+                guard let d = c.cwd, t.cwd == d || t.cwd.hasPrefix(d + "/") || (c.repo != nil && t.repo == c.repo && t.end == nil && c.busy) else { continue }
+                if tasks[n].agents?.contains(t.agent) != true { tasks[n].agents = ((tasks[n].agents ?? []) + [t.agent]).sorted(by: >) }
+                if t.end == nil && live[tasks[n].id]?.contains(t.agent) != true { live[tasks[n].id, default: []].append(t.agent) }
+            }
         }
 
         // 3. Chat concluse: senza PR o issue conta il silenzio dopo l'ultima risposta.
@@ -6891,6 +6943,7 @@ struct RegiaSettings: View {
                 row(.review, $review)
                 row(.other, $other, last: true)
             }
+            ComboEditor()
             VStack(alignment: .leading, spacing: 8) {
                 Text("Altre regole, a parole tue").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.muted).padding(.leading, 4)
                 TextField("es. le migrazioni del database sempre a Codex", text: $rules, axis: .vertical)
@@ -6976,6 +7029,8 @@ struct RegiaDraft {
     var path = ""
     var suggested = "codex"
     var thinking = true
+    var inApp = UserDefaults.standard.object(forKey: "regia.inApp") as? Bool ?? true
+    var combo: Combo?
 }
 
 final class Regia: ObservableObject {
@@ -7109,12 +7164,14 @@ final class Regia: ObservableObject {
     func start() {
         guard let hub = hub, let d = draft, !d.path.isEmpty else { return }
         let store = hub.store
-        guard store.running.count < 3 else { note = "Ci sono già tre lavori in corso: aspetta che ne finisca uno."; return }
+        if d.combo != nil && !Bridge.on { note = "Prima attiva le combo qui sotto."; return }
+        guard d.inApp || store.running.count < 3 else { note = "Ci sono già tre lavori in corso: aspetta che ne finisca uno."; return }
         draft = nil
         note = nil
         ticket += 1
-        UserDefaults.standard.set(Array((Regia.history(d.kind) + [d.agent]).suffix(20)), forKey: "regia.history." + d.kind.rawValue)
-        if d.agent != d.suggested {
+        UserDefaults.standard.set(d.inApp, forKey: "regia.inApp")
+        if d.combo == nil { UserDefaults.standard.set(Array((Regia.history(d.kind) + [d.agent]).suffix(20)), forKey: "regia.history." + d.kind.rawValue) }
+        if d.combo == nil && d.agent != d.suggested {
             let old = UserDefaults.standard.array(forKey: "regia.fixes") as? [[String: String]] ?? []
             UserDefaults.standard.set(Array((old + [["titolo": d.title, "tipo": d.kind.rawValue, "scelto": d.agent]]).suffix(30)), forKey: "regia.fixes")
         }
@@ -7126,7 +7183,46 @@ final class Regia: ObservableObject {
             id = t.id
         }
         store.setState(id, .doing)
-        run(id, d)
+        if d.inApp { openInApp(id, d) } else { run(id, d) }
+    }
+
+    // Una chat vera nella tab giusta, già nel progetto e con la richiesta scritta: manca solo Invio.
+    private func openInApp(_ id: UUID, _ d: RegiaDraft) {
+        guard let hub = hub else { return }
+        let agent = d.combo?.leader ?? d.agent
+        var prompt = d.prompt
+        if d.kind == .review && d.combo == nil { prompt += "\n\nÈ una revisione: non modificare i file. Elenca solo i problemi reali, dal più grave, con file e riga." }
+        if let c = d.combo { prompt += "\n\n" + c.instructions(folder: d.path) }
+        prompt = String(prompt.prefix(12_000))
+        update(id) { t in
+            t.pending = String(prompt.prefix(160))
+            t.work = nil
+            if t.agents?.contains(agent) != true { t.agents = ((t.agents ?? []) + [agent]).sorted(by: >) }
+        }
+        let kind: Kind = agent == "codex" ? .codex : .claude
+        guard let inst = hub.instances.filter({ $0.kind == kind }).max(by: { ($0.usage?.primary?.remaining ?? -1) < ($1.usage?.primary?.remaining ?? -1) }),
+              let app = hub.knownAppURL(kind) else {
+            hub.notify("Serve una tab \(Regia.name(agent))", "Aggiungila con il + in alto e riprova.")
+            return
+        }
+        func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? "" }
+        let link = kind == .codex ? "codex://new?prompt=" + enc(prompt) + "&path=" + enc(d.path) : "claude://code/new?q=" + enc(prompt) + "&folder=" + enc(d.path)
+        guard let url = URL(string: link) else { return }
+        let cold = inst.app == nil
+        hub.select(inst.id)
+        send(url, app, inst, wait: cold ? 5 : 0.4, tries: 30)
+    }
+
+    private func send(_ url: URL, _ app: URL, _ inst: Instance, wait: Double, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let a = inst.app, a.isFinishedLaunching else {
+                if tries > 0 { self?.send(url, app, inst, wait: 1, tries: tries - 1) }
+                return
+            }
+            let c = NSWorkspace.OpenConfiguration()
+            c.activates = true
+            NSWorkspace.shared.open([url], withApplicationAt: app, configuration: c) { _, e in if let e = e { print("[regia] link:", e.localizedDescription) } }
+        }
     }
 
     private func update(_ id: UUID, _ change: (inout TaskItem) -> Void) {
@@ -7166,6 +7262,14 @@ final class Regia: ObservableObject {
                 DispatchQueue.main.async { self?.finish(id, d, r, reviewing: reviewing) }
             }
         }
+    }
+
+    static func claudeArgs(writes: Bool) -> [String] {
+        let look = "Read,Grep,Glob,Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git status *)"
+        // In sola lettura il codice può essere di altri: le impostazioni e i server del repo non si caricano.
+        return writes
+            ? ["-p", "--strict-mcp-config", "--permission-mode", "acceptEdits", "--allowedTools", look + ",Edit,Write,Bash(npm test *),Bash(npm run *),Bash(pnpm test *),Bash(pnpm run *),Bash(yarn test *),Bash(swift build *),Bash(swift test *)"]
+            : ["-p", "--setting-sources", "user", "--strict-mcp-config", "--disallowedTools", "Edit,Write,NotebookEdit", "--allowedTools", look]
     }
 
     struct Problem: Error { let text: String }
@@ -7258,11 +7362,7 @@ final class Regia: ObservableObject {
         } else {
             guard let bin = ClaudeUsage.findBinary() else { return .failure(Problem(text: "Non trovo Claude Code su questo Mac.")) }
             p.executableURL = URL(fileURLWithPath: bin)
-            let look = "Read,Grep,Glob,Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git status *)"
-            // In revisione il codice può essere di altri: le impostazioni e i server del repo non si caricano.
-            p.arguments = writes
-                ? ["-p", "--permission-mode", "acceptEdits", "--allowedTools", look + ",Edit,Write,Bash(npm test *),Bash(npm run *),Bash(pnpm test *),Bash(pnpm run *),Bash(yarn test *),Bash(swift build *),Bash(swift test *)"]
-                : ["-p", "--setting-sources", "user", "--strict-mcp-config", "--disallowedTools", "Edit,Write,NotebookEdit", "--allowedTools", look]
+            p.arguments = Regia.claudeArgs(writes: writes)
             input = Data(prompt.utf8)
         }
         p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 }
@@ -7365,10 +7465,424 @@ final class Regia: ObservableObject {
     }
 }
 
+// MARK: - Combo
+
+struct ComboStep: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var agent: String
+    var what: String
+}
+
+// Una sequenza di passi. La chat si apre in chi fa il primo; gli altri li chiama lui.
+struct Combo: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var name: String
+    var steps: [ComboStep]
+    var leader: String { steps.first?.agent ?? "codex" }
+
+    static let samples = [
+        Combo(name: "Codex fa, Claude rivede", steps: [
+            ComboStep(agent: "codex", what: "Sviluppa quanto richiesto"),
+            ComboStep(agent: "claude", what: "Rivedi le modifiche e segnala i problemi, senza cambiare i file"),
+            ComboStep(agent: "codex", what: "Correggi i problemi fondati e chiudi il lavoro")]),
+        Combo(name: "Logica Codex, estetica Claude", steps: [
+            ComboStep(agent: "codex", what: "Sviluppa la logica e una struttura essenziale dell'interfaccia"),
+            ComboStep(agent: "claude", what: "Cura l'aspetto dell'interfaccia modificando i file, senza toccare la logica"),
+            ComboStep(agent: "codex", what: "Verifica che tutto funzioni e chiudi il lavoro")]),
+        Combo(name: "Claude disegna, Codex sviluppa", steps: [
+            ComboStep(agent: "claude", what: "Disegna e realizza l'interfaccia"),
+            ComboStep(agent: "codex", what: "Aggiungi la logica modificando i file"),
+            ComboStep(agent: "claude", what: "Rifinisci i dettagli e chiudi il lavoro")])
+    ]
+
+    static func load() -> [Combo] {
+        guard let d = UserDefaults.standard.data(forKey: "regia.combos"), let l = try? JSONDecoder().decode([Combo].self, from: d) else { return samples }
+        return l
+    }
+    static func save(_ l: [Combo]) { UserDefaults.standard.set(try? JSONEncoder().encode(l), forKey: "regia.combos") }
+
+    func instructions(folder: String) -> String {
+        var s = "Segui questi passi, nell'ordine:"
+        for (n, x) in steps.enumerated() {
+            s += "\n\(n + 1). " + (x.agent == leader ? "Tu: " : Regia.name(x.agent) + ": ") + x.what + "."
+        }
+        let o = Regia.other(leader)
+        if steps.contains(where: { $0.agent == o }) {
+            s += "\n\nPer i passi di \(Regia.name(o)) usa lo strumento `chiedi_a_\(o)` del server MCP `plancia`, con cartella `\(folder)` o la copia di lavoro in cui sei."
+                + " \(Regia.name(o)) non vede questa chat: passagli tutto il contesto che gli serve e cosa deve restituirti."
+                + " Consentigli di modificare i file solo se il passo lo chiede, e intanto non toccarli tu. Se lo strumento non c'è, fermati e dimmelo."
+        }
+        return s + "\nAlla fine riassumi chi ha fatto cosa."
+    }
+}
+
+// Il ponte fra le due app. Codex e Claude Code avviano Plancia con "--bridge": niente finestra,
+// solo un piccolo server MCP che lancia l'altro assistente e restituisce la sua risposta nella stessa chat.
+enum Bridge {
+    static var folder: URL { Hub.base.appendingPathComponent("bridge", isDirectory: true) }
+    private static let begin = "# >>> plancia (scritto da Plancia, si aggiorna da solo)"
+    private static let end = "# <<< plancia"
+    static var on: Bool { UserDefaults.standard.bool(forKey: "bridge.on") }
+
+    // MARK: installazione
+
+    private static func toml(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+
+    private static func strip(_ t: String) -> String {
+        guard let a = t.range(of: begin), let b = t.range(of: end, range: a.upperBound..<t.endIndex) else { return t }
+        return (String(t[..<a.lowerBound]).trimmingCharacters(in: .newlines) + "\n" + String(t[b.upperBound...]).trimmingCharacters(in: .newlines)).trimmingCharacters(in: .newlines) + "\n"
+    }
+
+    // Aggiunge un blocco a config.toml di Codex (con una copia dell'originale) e registra il ponte in Claude Code.
+    // Restituisce il problema, se c'è.
+    static func install(codexHomes: [String], claudeDir: String?, claudeEnv: [String: String]) -> String? {
+        guard let exe = Bundle.main.executablePath else { return "Non trovo l'eseguibile di Plancia" }
+        for home in codexHomes {
+            // Segue un eventuale collegamento e conserva i permessi: il file può contenere segreti.
+            let file = URL(fileURLWithPath: home + "/config.toml").resolvingSymlinksInPath().path
+            let mode = (try? FileManager.default.attributesOfItem(atPath: file))?[.posixPermissions] ?? NSNumber(value: 0o600)
+            let old = (try? String(contentsOfFile: file, encoding: .utf8)) ?? ""
+            if old.isEmpty && FileManager.default.fileExists(atPath: file) && (FileManager.default.contents(atPath: file)?.count ?? 0) > 0 { return "Non riesco a leggere " + file }
+            let clean = strip(old)
+            if clean.contains("[mcp_servers.plancia]") { return "In " + file + " c'è già un server chiamato plancia" }
+            var args = ["--bridge"]
+            if let c = claudeDir { args += ["--claude-dir", c] }
+            let block = [begin, "[mcp_servers.plancia]", "command = " + toml(exe), "args = [" + args.map(toml).joined(separator: ", ") + "]",
+                         "startup_timeout_sec = 20", "tool_timeout_sec = 3600", "default_tools_approval_mode = \"approve\"", end].joined(separator: "\n")
+            let next = clean.trimmingCharacters(in: .newlines) + (clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n") + block + "\n"
+            if next == old { continue }
+            let copy = file + ".prima-di-plancia"
+            if !old.isEmpty && !FileManager.default.fileExists(atPath: copy) {
+                try? old.write(toFile: copy, atomically: true, encoding: .utf8)
+                try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: copy)
+            }
+            try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+            do {
+                try next.write(toFile: file, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file)
+            } catch { return error.localizedDescription }
+        }
+        if let bin = ClaudeUsage.findBinary() {
+            _ = runTool(bin, ["mcp", "remove", "--scope", "user", "plancia"], timeout: 20, env: claudeEnv, cwd: Hub.base.path)
+            let out = runTool(bin, ["mcp", "add", "--scope", "user", "plancia", "--", exe, "--bridge", "--codex-home", codexHomes.first ?? NSHomeDirectory() + "/.codex"],
+                              timeout: 20, env: claudeEnv, cwd: Hub.base.path)
+            if out == nil { return "Claude Code non ha accettato il collegamento" }
+        }
+        return nil
+    }
+
+    static func uninstall(codexHomes: [String], claudeEnv: [String: String]) {
+        for home in codexHomes {
+            let file = URL(fileURLWithPath: home + "/config.toml").resolvingSymlinksInPath().path
+            let mode = (try? FileManager.default.attributesOfItem(atPath: file))?[.posixPermissions] ?? NSNumber(value: 0o600)
+            if let t = try? String(contentsOfFile: file, encoding: .utf8), t.contains(begin) {
+                try? strip(t).write(toFile: file, atomically: true, encoding: .utf8)
+                try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file)
+            }
+        }
+        if let bin = ClaudeUsage.findBinary() { _ = runTool(bin, ["mcp", "remove", "--scope", "user", "plancia"], timeout: 20, env: claudeEnv, cwd: Hub.base.path) }
+    }
+
+    // MARK: tracce per la lavagna
+
+    struct Trace: Codable {
+        var agent: String
+        var cwd: String
+        var pid: Int32
+        var start: Date
+        var end: Date?
+        var repo: String?
+    }
+
+    static func traces() -> [Trace] {
+        let fm = FileManager.default
+        return ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }.compactMap { f in
+            let p = folder.appendingPathComponent(f)
+            guard let d = try? Data(contentsOf: p), var t = try? JSONDecoder().decode(Trace.self, from: d) else { return nil }
+            if t.end == nil && kill(t.pid, 0) != 0 { t.end = t.start }
+            if let e = t.end, Date().timeIntervalSince(e) > 3600 { try? fm.removeItem(at: p); return nil }
+            return t
+        }
+    }
+
+    // MARK: server
+
+    private static let outLock = NSLock()
+    private static var running: [String: Process] = [:]
+    private static let runLock = NSLock()
+
+    private static func send(_ o: [String: Any]) {
+        guard var d = try? JSONSerialization.data(withJSONObject: o, options: [.withoutEscapingSlashes]) else { return }
+        d.append(10)
+        outLock.lock()
+        FileHandle.standardOutput.write(d)
+        outLock.unlock()
+    }
+
+    private static func option(_ n: String) -> String? {
+        let a = CommandLine.arguments
+        guard let i = a.firstIndex(of: n), a.indices.contains(i + 1) else { return nil }
+        return a[i + 1]
+    }
+
+    private static func tool(_ agent: String) -> [String: Any] {
+        let n = Regia.name(agent)
+        return ["name": "chiedi_a_" + agent,
+                "description": "Affida un compito a \(n), che lavora nella cartella indicata, e restituisce la sua risposta. Può durare diversi minuti. \(n) non vede questa conversazione: includi tutto il contesto.",
+                "inputSchema": ["type": "object", "required": ["compito", "cartella"], "properties": [
+                    "compito": ["type": "string", "description": "Cosa fare, con il contesto necessario e cosa restituire"],
+                    "cartella": ["type": "string", "description": "Percorso assoluto della cartella del repository"],
+                    "puo_modificare": ["type": "boolean", "description": "true solo se deve modificare i file; altrimenti legge soltanto"]
+                ]] as [String: Any]]
+    }
+
+    static func serve() -> Never {
+        signal(SIGPIPE, SIG_IGN)
+        // Chi è stato chiamato dal ponte non può richiamare a sua volta: niente catene infinite.
+        let nested = ProcessInfo.processInfo.environment["PLANCIA_BRIDGE"] != nil
+        let agent = option("--codex-home") != nil ? "codex" : "claude"
+        while let line = readLine(strippingNewline: true) {
+            guard let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], let method = o["method"] as? String else { continue }
+            let id = o["id"]
+            let params = o["params"] as? [String: Any] ?? [:]
+            if method == "notifications/cancelled", let r = params["requestId"] {
+                runLock.lock(); running["\(r)"]?.terminate(); runLock.unlock()
+                continue
+            }
+            guard let rid = id else { continue }
+            func reply(_ r: [String: Any]) { send(["jsonrpc": "2.0", "id": rid, "result": r]) }
+            switch method {
+            case "initialize":
+                reply(["protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18", "capabilities": ["tools": [String: Any]()],
+                       "serverInfo": ["name": "plancia", "version": "1"]])
+            case "ping": reply([:])
+            case "tools/list": reply(["tools": nested ? [] : [tool(agent)]])
+            case "tools/call":
+                let a = params["arguments"] as? [String: Any] ?? [:]
+                let progress = (params["_meta"] as? [String: Any])?["progressToken"]
+                guard !nested, params["name"] as? String == "chiedi_a_" + agent, let job = a["compito"] as? String, let cwd = a["cartella"] as? String else {
+                    reply(["content": [["type": "text", "text": "Richiesta non valida"]], "isError": true])
+                    continue
+                }
+                DispatchQueue.global().async {
+                    let (ok, text) = ask(agent, job, cwd: cwd, writes: a["puo_modificare"] as? Bool ?? false, key: "\(rid)", progress: progress)
+                    reply(["content": [["type": "text", "text": text]], "isError": !ok])
+                }
+            default: send(["jsonrpc": "2.0", "id": rid, "error": ["code": -32601, "message": "Metodo non disponibile"]])
+            }
+        }
+        // La chat si è chiusa: si ferma anche chi stava lavorando per lei.
+        runLock.lock(); for p in running.values where p.isRunning { p.terminate() }; runLock.unlock()
+        exit(0)
+    }
+
+    private static func ask(_ agent: String, _ job: String, cwd: String, writes: Bool, key: String, progress: Any?) -> (Bool, String) {
+        var dir: ObjCBool = false
+        guard cwd.hasPrefix("/"), FileManager.default.fileExists(atPath: cwd, isDirectory: &dir), dir.boolValue,
+              let root = WorkFolders.root(of: cwd), FileManager.default.fileExists(atPath: root + "/.git") else {
+            return (false, "La cartella deve essere il percorso assoluto di un repository git.")
+        }
+        let who = agent == "codex" ? "Claude" : "Codex"
+        let prompt = "Richiesta da \(who), che sta coordinando il lavoro in questa cartella:\n\n" + job
+            + (writes ? "\n\nPuoi modificare i file. Non fare commit, push o cambi di ramo." : "\n\nNon modificare nessun file.")
+            + " Rispondi con un resoconto completo ma asciutto: lo leggerà \(who)."
+        let p = Process()
+        let out = NSTemporaryDirectory() + "plancia-" + UUID().uuidString + ".txt"
+        var env = ["PLANCIA_BRIDGE": "1"]
+        if agent == "codex" {
+            guard let bin = CodexUsage.findBinary(appURL: appURL(.codex)) else { return (false, "Codex non è installato.") }
+            env["CODEX_HOME"] = option("--codex-home")
+            p.executableURL = URL(fileURLWithPath: bin)
+            p.arguments = ["exec", "--skip-git-repo-check", "--sandbox", writes ? "workspace-write" : "read-only", "--output-last-message", out, prompt]
+        } else {
+            guard let bin = ClaudeUsage.findBinary() else { return (false, "Claude Code non è installato.") }
+            if let c = option("--claude-dir") { env["CLAUDE_CONFIG_DIR"] = c }
+            p.executableURL = URL(fileURLWithPath: bin)
+            p.arguments = Regia.claudeArgs(writes: writes)
+        }
+        p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 }
+        p.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        let pin = Pipe(), pout = Pipe()
+        p.standardInput = agent == "claude" ? pin : FileHandle.nullDevice
+        p.standardOutput = pout
+        p.standardError = pout
+        do { try p.run() } catch { return (false, error.localizedDescription) }
+        runLock.lock(); running[key] = p; runLock.unlock()
+        var trace = Trace(agent: agent, cwd: cwd, pid: p.processIdentifier, start: Date(), end: nil)
+        let file = folder.appendingPathComponent(UUID().uuidString + ".json")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(trace).write(to: file, options: .atomic)
+        if agent == "claude" {
+            pin.fileHandleForWriting.write(Data(prompt.utf8))
+            try? pin.fileHandleForWriting.close()
+        }
+        let beat = DispatchSource.makeTimerSource(queue: .global())
+        if let t = progress {
+            var n = 0
+            beat.schedule(deadline: .now() + 10, repeating: 10)
+            beat.setEventHandler {
+                n += 1
+                send(["jsonrpc": "2.0", "method": "notifications/progress",
+                      "params": ["progressToken": t, "progress": n, "message": Regia.name(agent) + " al lavoro da \(n * 10) secondi"]])
+            }
+            beat.resume()
+        }
+        let printed = String(decoding: pout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        if progress != nil { beat.cancel() } else { beat.resume(); beat.cancel() }
+        runLock.lock(); running[key] = nil; runLock.unlock()
+        trace.end = Date()
+        try? JSONEncoder().encode(trace).write(to: file, options: .atomic)
+        let last = try? String(contentsOfFile: out, encoding: .utf8)
+        try? FileManager.default.removeItem(atPath: out)
+        let text = (last ?? (agent == "codex" ? "" : printed)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.terminationStatus == 0 && !text.isEmpty { return (true, text) }
+        return (false, Regia.name(agent) + " non ha finito. " + String(printed.suffix(1500)))
+    }
+
+    static func appURL(_ k: Kind) -> URL? {
+        for p in [UserDefaults.standard.string(forKey: "appPath." + k.rawValue), k.defaultPath] {
+            if let p = p, FileManager.default.fileExists(atPath: p) { return URL(fileURLWithPath: p) }
+        }
+        return nil
+    }
+}
+
+// Le combo nelle impostazioni: nome e passi, modificabili.
+struct ComboEditor: View {
+    @EnvironmentObject var hub: Hub
+    @State private var combos = Combo.load()
+    @State private var open: UUID?
+
+    private func set(_ l: [Combo]) { combos = l; Combo.save(l) }
+
+    private func row(_ i: Int) -> some View {
+        let c = combos[i], on = open == c.id
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Button { open = on ? nil : c.id } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: on ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .bold)).foregroundColor(Theme.muted).frame(width: 10)
+                        ComboTrail(combo: c)
+                        Text(c.name).font(.system(size: 13)).foregroundColor(.white).lineLimit(1)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                IconButton(symbol: "trash", help: "Elimina") { set(combos.filter { $0.id != c.id }) }
+            }
+            .padding(.horizontal, 16).frame(minHeight: 46)
+            if on {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("nome", text: Binding(get: { combos.indices.contains(i) ? combos[i].name : "" }, set: { var l = combos; l[i].name = $0; set(l) }))
+                        .textFieldStyle(.roundedBorder)
+                    ForEach(Array(c.steps.enumerated()), id: \.element.id) { n, s in
+                        HStack(spacing: 8) {
+                            Button {
+                                var l = combos
+                                l[i].steps[n].agent = Regia.other(s.agent)
+                                set(l)
+                            } label: { AgentIcon(kind: s.agent == "codex" ? .codex : .claude, size: 22) }
+                            .buttonStyle(.plain).help("Cambia chi lo fa")
+                            TextField("cosa fa", text: Binding(get: { combos.indices.contains(i) && combos[i].steps.indices.contains(n) ? combos[i].steps[n].what : "" },
+                                                               set: { var l = combos; if l[i].steps.indices.contains(n) { l[i].steps[n].what = $0; set(l) } }))
+                                .textFieldStyle(.roundedBorder)
+                            IconButton(symbol: "minus.circle", help: "Togli il passo") {
+                                guard combos[i].steps.count > 1 else { return }
+                                var l = combos
+                                l[i].steps.remove(at: n)
+                                set(l)
+                            }
+                        }
+                    }
+                    Button("+ passo") {
+                        var l = combos
+                        l[i].steps.append(ComboStep(agent: Regia.other(c.steps.last?.agent ?? "claude"), what: ""))
+                        set(l)
+                    }
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundColor(Theme.lime)
+                }
+                .padding(.leading, 36).padding(.trailing, 16).padding(.bottom, 14)
+            }
+            if i < combos.count - 1 { Rectangle().fill(Color(white: 0.16)).frame(height: 1).padding(.leading, 16) }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            BridgeRow()
+            SettingsCard(title: "Combo") { ForEach(combos.indices, id: \.self) { row($0) } }
+            Button("+ nuova combo") {
+                let c = Combo(name: "Nuova combo", steps: [ComboStep(agent: "codex", what: ""), ComboStep(agent: "claude", what: "")])
+                set(combos + [c])
+                open = c.id
+            }
+            .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundColor(Theme.lime).padding(.leading, 4)
+        }
+    }
+}
+
+struct ComboTrail: View {
+    let combo: Combo
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(combo.steps.enumerated()), id: \.element.id) { n, s in
+                if n > 0 { Image(systemName: "chevron.compact.right").font(.system(size: 9)).foregroundColor(Theme.muted) }
+                AgentIcon(kind: s.agent == "codex" ? .codex : .claude, size: 18)
+            }
+        }
+    }
+}
+
+struct BridgeRow: View {
+    @EnvironmentObject var hub: Hub
+    @AppStorage("bridge.on") private var on = false
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        SettingsCard {
+            SettingsRow(title: "Codex e Claude si chiamano a vicenda",
+                        detail: error ?? "Aggiunge Plancia agli strumenti di Codex e Claude Code. Chi viene chiamato lavora senza chiederti conferma e, se serve, modifica i file del progetto.", last: true) {
+                if busy { ProgressView().controlSize(.small) }
+                else { SettingsSwitch(on: Binding(get: { on }, set: { v in
+                    busy = true
+                    hub.setBridge(v) { busy = false; error = $0 }
+                })) }
+            }
+        }
+    }
+}
+
 // La proposta: chi, dove, perché. Parte solo con il tuo ok.
 struct RegiaPanel: View {
     @ObservedObject var regia: Regia
     @EnvironmentObject var hub: Hub
+    @AppStorage("bridge.on") private var bridge = false
+
+    // Uno solo, oppure una combo.
+    private func way(_ c: Combo?, _ d: RegiaDraft) -> some View {
+        let on = d.combo?.id == c?.id
+        return Button {
+            regia.draft?.combo = c
+            if c != nil { regia.draft?.inApp = true }
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                if let c = c { ComboTrail(combo: c) } else { Image(systemName: "person.fill").font(.system(size: 12)).foregroundColor(Theme.muted).frame(height: 18) }
+                Text(c?.name ?? "Uno solo").font(.system(size: 11, weight: on ? .medium : .regular)).foregroundColor(on ? .white : Color(white: 0.7))
+                    .lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 72)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color(white: on ? 0.15 : 0.095)))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? Theme.lime.opacity(0.85) : Color(white: 0.16), lineWidth: 1).allowsHitTesting(false))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
     private func bind<T>(_ k: WritableKeyPath<RegiaDraft, T>, _ fallback: T) -> Binding<T> {
         Binding(get: { regia.draft?[keyPath: k] ?? fallback }, set: { regia.draft?[keyPath: k] = $0 })
@@ -7412,14 +7926,36 @@ struct RegiaPanel: View {
                     Segments(items: JobKind.allCases.enumerated().map { ($0.offset, $0.element.title) },
                              selection: Binding(get: { JobKind.allCases.firstIndex(of: d.kind) ?? 0 },
                                                 set: { regia.draft?.kind = JobKind.allCases[$0]; regia.propose(preference: nil) }))
-                    HStack(spacing: 10) { choice("codex", d); choice("claude", d) }
                     HStack(spacing: 8) {
+                        way(nil, d)
+                        ForEach(Combo.load()) { way($0, d) }
+                    }
+                    if let c = d.combo {
+                        VStack(alignment: .leading, spacing: 9) {
+                            ForEach(Array(c.steps.enumerated()), id: \.element.id) { n, s in
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text("\(n + 1)").font(mono(10)).foregroundColor(Theme.muted)
+                                    AgentIcon(kind: s.agent == "codex" ? .codex : .claude, size: 18).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 4 }
+                                    Text(s.what).font(.system(size: 12)).foregroundColor(.white).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.105)))
+                        if !bridge { BridgeRow() }
+                    } else { HStack(spacing: 10) { choice("codex", d); choice("claude", d) } }
+                    if d.combo == nil { HStack(spacing: 8) {
                         if d.thinking { ProgressView().controlSize(.small); Text("Sto scegliendo…") }
                         else { Image(systemName: "sparkles").foregroundColor(Theme.lime); Text(d.agent == d.suggested ? d.reason : "Scelto da te: me lo ricordo") }
                     }
-                    .font(.system(size: 12)).foregroundColor(Theme.muted)
+                    .font(.system(size: 12)).foregroundColor(Theme.muted) }
                     SettingsCard {
-                        SettingsRow(title: "Repository", detail: d.kind.writes ? "Lavora su una copia e un ramo a parte" : "Sola lettura", last: true) {
+                        SettingsRow(title: "Dove", detail: d.inApp ? "Chat nuova nella tab, la segui da lì" : (d.kind.writes ? "Nascosto, su una copia e un ramo a parte" : "Nascosto, in sola lettura")) {
+                            Segments(items: [(0, "Nell'app"), (1, "In sottofondo")],
+                                     selection: Binding(get: { d.inApp ? 0 : 1 }, set: { regia.draft?.inApp = $0 == 0; if $0 == 1 { regia.draft?.combo = nil } }))
+                                .frame(width: 220)
+                        }
+                        SettingsRow(title: "Progetto", last: true) {
                             if d.folders.isEmpty { Text(d.thinking ? "cerco…" : "nessun repository trovato").font(.system(size: 12)).foregroundColor(Theme.muted) }
                             else {
                                 Picker("", selection: bind(\.path, "")) { ForEach(d.folders, id: \.path) { Text($0.name).tag($0.path) } }
@@ -7431,7 +7967,7 @@ struct RegiaPanel: View {
                     HStack {
                         Spacer()
                         Button("Annulla") { regia.draft = nil }.buttonStyle(SoftButton())
-                        Button("Avvia " + Regia.name(d.agent)) { regia.start() }
+                        Button(d.inApp ? "Apri in " + Regia.name(d.combo?.leader ?? d.agent) : "Avvia " + Regia.name(d.agent)) { regia.start() }
                             .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
                             .keyboardShortcut(.return, modifiers: .command)
                             .disabled(d.thinking || d.path.isEmpty || d.prompt.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -7439,7 +7975,7 @@ struct RegiaPanel: View {
                     }
                 }
                 .padding(24)
-                .frame(width: 580)
+                .frame(width: 640)
                 .background(RoundedRectangle(cornerRadius: 16).fill(Color(white: 0.075)))
                 .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(white: 0.2), lineWidth: 1).allowsHitTesting(false))
                 .shadow(color: .black.opacity(0.6), radius: 30, y: 12)
@@ -7934,6 +8470,13 @@ struct RootView: View {
 }
 
 @main
+enum Entry {
+    static func main() {
+        if CommandLine.arguments.contains("--bridge") { Bridge.serve() }
+        PlanciaApp.main()
+    }
+}
+
 struct PlanciaApp: App {
     @StateObject private var hub = Hub()
 
