@@ -55,23 +55,49 @@ This runs locally and uses no credit. Optionally, a model can title chats and ju
 
 ## Chat with Plancia
 
-The sidebar holds your saved chats at the top and your work, by project, below. ⌘N starts a new chat from any tab.
+The sidebar holds your saved chats at the top and your work, by project, below. ⌘N starts a new chat from any tab. You can write or use macOS dictation.
 
-Write, or dictate with macOS dictation, what you want in plain words: *"on the shop, Claude designs the checkout, Codex connects the data, then Claude reviews it"*. Plancia prepares the task: title, project, repositories and who does what. You can change it by replying, start it, or keep it in *Da fare*. If the task is already on the board, it reuses that card.
+Plancia is an agent that works through the app's own commands, not by clicking around the screen. It can:
 
-- **Projects** are sets of repositories. *Nuovo progetto* in the sidebar lists the repositories found on your Mac: tick the ones you want and Plancia suggests a name. Right-click a project and choose *Modifica…* to change it.
-- **Workflows** are reusable chains. Describe one and give it a name: it is saved right away, and you can edit its steps on the spot. Load it again from the menu or by naming it in the chat.
-- **Everything on the card is editable:** request, project, steps and their order. *cambia* opens the manual editor, where you choose repositories. Without a model API key, this editor replaces the chat.
+- **See:** read the latest messages of your Codex and Claude Code chats, the files they changed, a repository's branch, commits and diff, and the state of a pull request. All of this is read-only. Files that usually hold secrets, such as `.env` or private keys, are never read.
+- **Act:** open tabs, chats, projects and desktops, manage cards, save workflows and rules, control Spotify, close apps and local servers.
+- **Delegate:** prepare a task for Codex or Claude, with project, repositories and steps. You can edit everything on the card before starting it.
 
-**Avvia** opens a new chat in the first tab with the request already typed. You press Return and follow it there. The card follows that chat from start to finish. Click a card to go back to its chat. Codex chats open through its documented link. Claude Desktop has no documented link for existing Code sessions, so depending on its version you may only land on the Claude tab.
+Closing apps or servers and deleting cards always wait for your confirmation. So does starting a task in a turn where Plancia has read text written by others, such as a chat, a diff or a pull request.
 
-Each message sends the provider you chose the conversation, the names of your projects, repositories, tabs (with their account label) and saved workflows, your rules, and the titles of up to 50 open cards. Chats are saved only on your Mac.
+Spotify starts tracks and playlists from their link. Paste a link once and ask Plancia to remember it by name. macOS asks for permission the first time.
 
-### Workflows with more than one agent
+Without a model API key, *Nuova chat* opens a manual editor instead.
 
-The first agent leads. When a step belongs to another one, it calls it and gets the answer back in the same chat.
+### Projects
 
-To allow this, turn on **Le istanze si chiamano fra loro**, then reopen the apps. Plancia adds itself as a local MCP server named `plancia`: a marked block in Codex's `config.toml`, with a backup of the original, and a user-level entry in Claude Code. Turning it off removes both.
+*Nuovo progetto* lists the repositories found on your Mac: tick the ones you want and Plancia suggests a name. Right-click a project and choose *Modifica…* to change it.
+
+### Workflows
+
+A workflow is a chain of steps, for example *Codex sets up the logic, Claude builds the interface, Codex checks it*. Describe one and give it a name: it is saved right away and its steps can be edited on the spot.
+
+Plancia runs it one step at a time, and every step is a normal chat in its own app:
+
+1. It opens the chat in the right folder with the request already typed.
+2. When the agent stops, Plancia reads the end of that chat and decides whether the step is finished, is waiting for you, or went wrong.
+3. It hands the result to the next step, in the same folder.
+
+By default you press Return and decide when to move on. With **Automatico**, Plancia sends the messages and moves on by itself, stopping when an agent needs you. It presses Return only after checking that the cursor is in a text field that contains its own request. A step waiting for a permission prompt inside Codex or Claude is not always recognised, so check the app if a step seems stuck.
+
+You can repeat a step, skip ahead or stop at any time.
+
+### Notifications
+
+When Codex or Claude finishes, or needs you, while you are looking at something else, a notification slides in at the bottom right. Click it to open that chat. You can turn it and its sound off in the settings.
+
+### What is sent to the model
+
+Each message sends the provider you chose the conversation and a snapshot of Plancia: open apps with their account label, projects, repositories, workflows, rules, local servers, recent chat titles and up to 40 open cards. When you ask about a chat, a diff or a pull request, that content is sent too. When a workflow step ends, the last part of its chat is sent so Plancia can judge it; you can turn this off in the settings. Plancia's own chats are saved only on your Mac.
+
+### Agents calling each other (optional)
+
+**Le istanze si chiamano fra loro**, in the settings, adds Plancia to Codex and Claude Code as a local MCP server named `plancia`, so a chat can call another agent on its own. Workflows don't need it. It writes a marked block in Codex's `config.toml`, with a backup of the original, and a user-level entry in Claude Code. Turning it off removes both.
 
 The agent that gets called runs without asking you for confirmation. Codex keeps its own sandbox. Claude Code has none: when a step allows changes, it can edit files in the project and run its test and package scripts. An agent that was called can't call back.
 
