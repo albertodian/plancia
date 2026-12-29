@@ -12,7 +12,7 @@ Plancia docks the **real** app windows, not web versions. The interface is in It
 - **Usage at a glance.** Remaining Codex and Claude limits on each tab. Claude's come from Claude Code's own `/usage` command, after you sign in to Claude Code once.
 - **A dashboard.** Projects, a kanban board, a list view, named groups of tasks (by hand or by parent issue), and export to Markdown or JSON.
 - **GitHub.** Open issues and pull requests that concern you, with a preview of description, files and comments. Drag one onto the board to add it.
-- **Codex on a task.** Starts `codex exec` on a card, in the matching project folder, after you confirm.
+- **Hand off work.** Describe a job, and Plancia proposes Codex or Claude based on your rules and remaining limits. It starts only after you confirm.
 - **Local servers and memory.** Shows the servers your apps left running and how much memory each profile uses.
 - **Desktops.** Moves Plancia and its docked apps to another desktop or display.
 
@@ -52,6 +52,16 @@ Plancia keeps the board up to date by itself. You can turn this off in the setti
 Each card shows whether Codex, Claude or both worked on it. A card you move by hand stays there until something new happens. Cloud chats leave no files on the Mac, so they appear only through their pull request.
 
 This runs locally and uses no credit. Optionally, a model can title chats and judge when they are finished. That sends an excerpt of the chat to the provider you chose, and it is off by default.
+
+## Handing off work
+
+Write a job in the top field and press **Affida**, or use the same button on a card.
+
+- **Who does it.** For each kind of work (design, development, review, other) you set how much goes to Claude and how much to Codex. You can add rules in your own words. If you change the proposal, Plancia takes that into account next time.
+- **Where it runs.** In a separate git worktree under `~/Library/Application Support/Hub/worktrees`, on a new `plancia/...` branch. Your files and current branch are not touched. Reviews can't edit files.
+- **What you get.** A summary and the diff. You can ask the other agent to review it, or push the branch and open the pull request page. Nothing is pushed or merged on its own.
+
+Plancia launches the official `codex` and `claude` command-line tools with your own sign-in, so jobs count toward your plan limits. Check that this use fits your provider's current terms; they can change. Codex runs in its own sandbox. Claude Code can edit files in the worktree and run your project's test and package scripts, without a sandbox.
 
 ## Good to know
 
