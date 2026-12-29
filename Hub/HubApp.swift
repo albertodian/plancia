@@ -3370,15 +3370,6 @@ struct BarView: View {
                 }
                 .buttonStyle(.plain)
             }
-            Button { hub.newTask() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus").font(.system(size: 11, weight: .bold))
-                    Text("Nuova task").fixedSize()
-                }
-                .frame(height: 20)
-            }
-            .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
-            .help("Dillo a Plancia (⌘N)")
             DeskMenu()
                 .padding(.leading, 6)
                 .padding(.trailing, 16)
@@ -9091,7 +9082,7 @@ struct ComboEditor: View {
             BridgeRow()
             SettingsCard(title: "I tuoi workflow") {
                 if combos.isEmpty {
-                    SettingsRow(title: "Ancora nessuno", detail: "Componi la catena in Nuova task e premi Salva workflow.", last: true) { EmptyView() }
+                    SettingsRow(title: "Ancora nessuno", detail: "Descrivi una catena in una nuova chat con Plancia e si salva da sola.", last: true) { EmptyView() }
                 }
                 ForEach(Array(combos.enumerated()), id: \.element.id) { n, c in
                     HStack(spacing: 12) {
@@ -9928,7 +9919,7 @@ struct PlanciaApp: App {
                 Button("Impostazioni…") { hub.openSettings() }.keyboardShortcut(",")
             }
             CommandGroup(replacing: .newItem) {
-                Button("Nuova task…") { hub.newTask() }.keyboardShortcut("n")
+                Button("Nuova chat con Plancia") { hub.newTask() }.keyboardShortcut("n")
                 Button("Cerca…") { hub.openSearch() }.keyboardShortcut("k")
                 Button("Aggiungi app…") { hub.addApp() }.keyboardShortcut("t")
                 Button("Sposta sullo schermo successivo") { hub.moveToNextScreen() }

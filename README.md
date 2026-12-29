@@ -55,7 +55,7 @@ This runs locally and uses no credit. Optionally, a model can title chats and ju
 
 ## Chat with Plancia
 
-The sidebar has a **Plancia** section above your projects, with a new chat and the saved ones. **Nuova task** in the top bar (or ⌘N) starts a new chat from any tab.
+The sidebar has a **Plancia** section above your projects, with a new chat and the saved ones. ⌘N starts a new chat from any tab.
 
 Write, or dictate with macOS dictation, what you want in plain words: *"on the shop, Claude designs the checkout, Codex connects the data, then Claude reviews it"*. Plancia prepares the task: title, project, repositories and who does what. You can change it by replying, start it, or keep it in *Da fare*. If the task is already on the board, it reuses that card.
 
