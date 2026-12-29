@@ -616,7 +616,28 @@ struct TaskItem: Identifiable, Codable, Equatable {
     var result: String?
     var ghKey: String?
     var url: String?
+    var groupID: UUID?
     var isPR: Bool { url?.contains("/pull/") ?? false }
+}
+
+// Un gruppo di compiti con un nome. I compiti restano card normali, ognuna nel suo stato:
+// nella lavagna il gruppo compare in ogni colonna in cui ha qualcosa.
+struct TaskGroup: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var collapsed = false
+}
+
+enum BoardEntry: Identifiable {
+    case single(TaskItem)
+    case group(TaskGroup, [TaskItem])
+
+    var id: UUID {
+        switch self {
+        case .single(let t): return t.id
+        case .group(let g, _): return g.id
+        }
+    }
 }
 
 struct NoteItem: Identifiable, Codable, Equatable {
@@ -630,6 +651,7 @@ struct DataFile: Codable {
     var tasks: [TaskItem] = []
     var notes: [NoteItem] = []
     var summaries: [String: String] = [:]
+    var groups: [TaskGroup]?   // opzionale: nei file più vecchi non c'è
 }
 
 func dayKey(_ d: Date) -> String {
@@ -643,6 +665,8 @@ final class Store: ObservableObject {
     @Published var data = DataFile() { didSet { scheduleSave() } }
     @Published var selectedProject: UUID?
     @Published var running = Set<UUID>()      // compiti in corso con Codex (non salvato)
+    @Published var picked = Set<UUID>()       // card selezionate (non salvato)
+    @Published var renaming: UUID?            // gruppo di cui si sta scrivendo il nome
 
     private let url: URL
     private var saveWork: DispatchWorkItem?
@@ -749,8 +773,111 @@ final class Store: ObservableObject {
 
     func deleteTask(_ id: UUID) {
         data.tasks.removeAll { $0.id == id }
+        picked.remove(id)
+        dropEmptyGroups()
     }
 
+    // MARK: gruppi
+
+    var groups: [TaskGroup] { data.groups ?? [] }
+
+    func group(_ id: UUID?) -> TaskGroup? {
+        guard let id = id else { return nil }
+        return data.groups?.first(where: { $0.id == id })
+    }
+
+    func members(_ id: UUID) -> [TaskItem] { data.tasks.filter { $0.groupID == id } }
+
+    // Card e gruppi nell'ordine della lavagna: il gruppo sta dove si trova la sua prima card.
+    func entries(_ tasks: [TaskItem]) -> [BoardEntry] {
+        var out: [BoardEntry] = []
+        var seen = Set<UUID>()
+        for t in tasks {
+            guard let g = group(t.groupID) else { out.append(.single(t)); continue }
+            if seen.insert(g.id).inserted { out.append(.group(g, tasks.filter { $0.groupID == g.id })) }
+        }
+        return out
+    }
+
+    // Con un nome il gruppo è pronto; senza, si apre subito il campo per scriverlo.
+    func makeGroup(_ ids: [UUID], name: String? = nil) {
+        if ids.isEmpty { return }
+        let g = TaskGroup(name: name ?? "Nuovo gruppo")
+        data.groups = groups + [g]
+        assign(ids, to: g.id)
+        if name == nil { renaming = g.id }
+    }
+
+    func assign(_ ids: [UUID], to id: UUID?) {
+        let set = Set(ids)
+        var tasks = data.tasks
+        for i in tasks.indices where set.contains(tasks[i].id) { tasks[i].groupID = id }
+        if tasks != data.tasks { data.tasks = tasks }
+        picked = []
+        dropEmptyGroups()
+    }
+
+    private func dropEmptyGroups() {
+        let used = Set(data.tasks.compactMap { $0.groupID })
+        if groups.contains(where: { !used.contains($0.id) }) { data.groups?.removeAll { !used.contains($0.id) } }
+    }
+
+    func renameGroup(_ id: UUID, _ name: String) {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, let i = data.groups?.firstIndex(where: { $0.id == id }) else { return }
+        data.groups?[i].name = n
+    }
+
+    func toggleGroup(_ id: UUID) {
+        guard let i = data.groups?.firstIndex(where: { $0.id == id }) else { return }
+        data.groups?[i].collapsed.toggle()
+    }
+
+    func setState(_ ids: [UUID], _ s: TaskState) { for id in ids { setState(id, s) } }
+
+    func togglePick(_ id: UUID) {
+        if picked.contains(id) { picked.remove(id) } else { picked.insert(id) }
+    }
+
+    // La card trascinata o cliccata, oppure tutta la selezione se ne fa parte.
+    func targets(_ id: UUID) -> [UUID] {
+        picked.contains(id) ? data.tasks.map { $0.id }.filter { picked.contains($0) } : [id]
+    }
+
+    // Numero della issue madre citata nel titolo, es. "(#2800)", o della issue stessa.
+    private func parentIssue(_ t: TaskItem) -> String? {
+        guard let key = t.ghKey, let repo = key.split(separator: "#").first else { return nil }
+        if !t.isPR { return key }
+        guard let m = t.title.range(of: "#[0-9]+", options: [.regularExpression, .backwards]) else { return nil }
+        return String(repo) + String(t.title[m])
+    }
+
+    // Card senza gruppo che riguardano la stessa issue, almeno due.
+    func issueClusters(_ tasks: [TaskItem]) -> [(String, [TaskItem])] {
+        var order: [String] = []
+        var map: [String: [TaskItem]] = [:]
+        for t in tasks where group(t.groupID) == nil {
+            guard let k = parentIssue(t) else { continue }
+            if map[k] == nil { order.append(k) }
+            map[k, default: []].append(t)
+        }
+        return order.compactMap { k in (map[k]?.count ?? 0) > 1 ? (k, map[k]!) : nil }
+    }
+
+    // Il nome è il titolo della issue madre; se non è fra quelle lette, il suo numero.
+    func groupByIssue(_ tasks: [TaskItem], github: [GHItem]) {
+        for (key, list) in issueClusters(tasks) {
+            let title = data.tasks.first(where: { $0.ghKey == key })?.title ?? github.first(where: { $0.key == key })?.title
+            let number = "#" + (key.split(separator: "#").last.map(String.init) ?? "")
+            var name = number
+            if let t = title {
+                // Via il prefisso "feat(vista): ".
+                let clean = t.replacingOccurrences(of: "^[a-z]+(\\([^)]*\\))?!?: ", with: "", options: .regularExpression)
+                name = clean.prefix(1).uppercased() + String(clean.dropFirst()) + " " + number
+            }
+            makeGroup(list.map { $0.id }, name: name)
+        }
+    }
 }
 
 enum Journal {
@@ -3167,6 +3294,7 @@ struct ProjectsColumn: View {
 
 struct BoardColumn: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject var gh: GitHub
     @State private var mode = 0
     @State private var newTask = ""
 
@@ -3183,6 +3311,19 @@ struct BoardColumn: View {
             HStack {
                 Text(title).font(.system(size: 18, weight: .semibold))
                 Spacer()
+                let clusters = store.issueClusters(tasks).count
+                if clusters > 0 {
+                    Button {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { store.groupByIssue(tasks, github: gh.items) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.stack.3d.up")
+                            Text("Raggruppa per issue")
+                        }
+                    }
+                    .buttonStyle(SoftButton())
+                    .help("Mette insieme le card che riguardano la stessa issue (\(clusters) grupp\(clusters == 1 ? "o" : "i"))")
+                }
                 ExportMenu()
                 Segments(items: [(0, "Kanban"), (1, "Lista")], selection: $mode)
                     .frame(width: 160)
@@ -3210,6 +3351,193 @@ struct BoardColumn: View {
         }
         .padding(20)
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .overlay(alignment: .bottom) {
+            if !store.picked.isEmpty {
+                PickBar().padding(.bottom, 32).transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: store.picked.isEmpty)
+    }
+}
+
+// Compare quando ci sono card selezionate.
+struct PickBar: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        let ids = store.data.tasks.map { $0.id }.filter { store.picked.contains($0) }
+        HStack(spacing: 10) {
+            Text("\(ids.count) selezionat\(ids.count == 1 ? "a" : "e")").font(.system(size: 12, weight: .medium))
+            Button("Raggruppa") { store.makeGroup(ids) }
+                .buttonStyle(SoftButton(tint: Theme.lime, filled: true))
+            if !store.groups.isEmpty {
+                Menu("Aggiungi a") {
+                    ForEach(store.groups) { g in Button(g.name) { store.assign(ids, to: g.id) } }
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+            }
+            IconButton(symbol: "xmark", help: "Annulla la selezione", size: 10) { store.picked = [] }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 11).fill(Color(white: 0.14)))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Theme.border, lineWidth: 1).allowsHitTesting(false))
+        .shadow(color: .black.opacity(0.6), radius: 14, y: 6)
+    }
+}
+
+// Voci di menu per raggruppare, uguali in Kanban e in Lista.
+struct GroupMenuItems: View {
+    let task: TaskItem
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        let ids = store.targets(task.id)
+        Menu(ids.count > 1 ? "Raggruppa le \(ids.count) selezionate" : "Gruppo") {
+            Button("Nuovo gruppo") { store.makeGroup(ids) }
+            if !store.groups.isEmpty { Divider() }
+            ForEach(store.groups) { g in
+                Button((g.id == task.groupID ? "✓ " : "") + g.name) { store.assign(ids, to: g.id) }
+            }
+        }
+        if store.group(task.groupID) != nil {
+            Button("Togli dal gruppo") { store.assign(ids, to: nil) }
+        }
+    }
+}
+
+struct PickCircle: View {
+    let id: UUID
+    let visible: Bool
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        let on = store.picked.contains(id)
+        Button { store.togglePick(id) } label: {
+            Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 12))
+                .foregroundColor(on ? Theme.lime : Theme.muted)
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(on || visible ? 1 : (store.picked.isEmpty ? 0 : 0.6))
+        .help("Seleziona per raggruppare (anche ⌘ clic)")
+    }
+}
+
+// Il riquadro di un gruppo: nome, conteggio e le card di quella colonna.
+struct TaskGroupBox<Content: View>: View {
+    let group: TaskGroup
+    let state: TaskState
+    let tasks: [TaskItem]
+    @ViewBuilder let content: () -> Content
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var gh: GitHub
+    @State private var targeted = false
+    @State private var hover = false
+    @State private var name = ""
+    @FocusState private var focused: Bool
+
+    // Se il gruppo è in più colonne, il nome si scrive solo nella prima.
+    private var editing: Bool {
+        store.renaming == group.id && TaskState.allCases.first(where: { st in store.members(group.id).contains { $0.state == st } }) == state
+    }
+
+    private func startEditing() {
+        name = group.name
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            focused = true
+            DispatchQueue.main.async { NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil) }
+        }
+    }
+
+    private func commit() {
+        guard editing else { return }
+        store.renameGroup(group.id, name)
+        store.renaming = nil
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button("Rinomina") { store.renaming = group.id }
+        Divider()
+        ForEach(TaskState.allCases, id: \.self) { st in
+            Button("Sposta tutto in " + st.title) { store.setState(store.members(group.id).map { $0.id }, st) }
+        }
+        Divider()
+        Button("Sciogli il gruppo") { store.assign(store.members(group.id).map { $0.id }, to: nil) }
+    }
+
+    private var header: some View {
+        let all = store.members(group.id)
+        let done = all.filter { $0.state == .done }.count
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(Theme.muted)
+                .rotationEffect(.degrees(group.collapsed ? 0 : 90))
+                .frame(width: 12)
+            if editing {
+                TextField("nome del gruppo", text: $name)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .focused($focused)
+                    .onSubmit { commit() }
+                    .onExitCommand { store.renaming = nil }
+                    .onChange(of: focused) { f in if !f { commit() } }
+            } else {
+                Text(group.name).font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .help(group.name)
+            }
+            Spacer(minLength: 4)
+            Text("\(done)/\(all.count)")
+                .font(mono(10))
+                .foregroundColor(done == all.count ? Theme.lime : Theme.muted)
+                .fixedSize()
+                .help("\(done) fatte su \(all.count), in tutte le colonne")
+            Menu { actions } label: { Text("⋯").font(mono(12)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .opacity(hover ? 1 : 0.45)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !editing { withAnimation(.easeOut(duration: 0.16)) { store.toggleGroup(group.id) } }
+        }
+        .contextMenu { actions }
+        .draggable("group:" + group.id.uuidString + ":" + state.rawValue) {
+            Text(group.name + " · \(tasks.count)").font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.15)))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            header
+            if !group.collapsed { content() }
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(targeted ? Theme.lime.opacity(0.08) : Color.white.opacity(0.035)))
+        .overlay(RoundedRectangle(cornerRadius: 12)
+            .strokeBorder(targeted ? Theme.lime.opacity(0.8) : Color(white: 0.2), lineWidth: 1)
+            .allowsHitTesting(false))
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.12), value: targeted)
+        .dropDestination(for: String.self) { items, _ in
+            // Un gruppo lasciato su un altro cambia solo colonna: non si fondono per sbaglio.
+            for p in items {
+                if p.hasPrefix("group:") { store.drop(p, on: state, github: gh.items) }
+                else { store.drop(p, into: group.id, state: state, github: gh.items) }
+            }
+            return true
+        } isTargeted: { targeted = $0 }
+        .onAppear { if editing { startEditing() } }
+        .onChange(of: store.renaming) { _ in if editing { startEditing() } }
     }
 }
 
@@ -3230,8 +3558,16 @@ struct KanbanColumn: View {
             .padding(.horizontal, 4)
             ScrollView {
                 VStack(spacing: 8) {
-                    ForEach(tasks) { t in
-                        TaskCard(task: t).transition(.scale(scale: 0.94).combined(with: .opacity))
+                    ForEach(store.entries(tasks)) { e in
+                        switch e {
+                        case .single(let t):
+                            TaskCard(task: t).transition(.scale(scale: 0.94).combined(with: .opacity))
+                        case .group(let g, let list):
+                            TaskGroupBox(group: g, state: state, tasks: list) {
+                                ForEach(list) { TaskCard(task: $0) }
+                            }
+                            .transition(.scale(scale: 0.96).combined(with: .opacity))
+                        }
                     }
                     if tasks.isEmpty {
                         Text(targeted ? "lascia qui" : (state == .todo ? "scrivi un compito o trascina da GitHub" : "trascina qui"))
@@ -3294,6 +3630,7 @@ struct TaskCard: View {
                 }
             }
             Spacer(minLength: 4)
+            PickCircle(id: task.id, visible: hover)
             Button {
                 store.setState(task.id, task.state == .done ? .todo : .done)
             } label: {
@@ -3329,11 +3666,20 @@ struct TaskCard: View {
             }
             .padding(8)
         }
-        .modifier(CardSurface(hover: hover, selected: task.ghKey != nil && gh.preview?.key == task.ghKey))
+        .modifier(CardSurface(hover: hover, selected: store.picked.contains(task.id) || task.ghKey != nil && gh.preview?.key == task.ghKey))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
-        .onTapGesture { if task.ghKey != nil { gh.open(task) } }
-        .draggable(task.id.uuidString)
+        .onTapGesture {
+            if NSEvent.modifierFlags.contains(.command) || (!store.picked.isEmpty && task.ghKey == nil) { store.togglePick(task.id) }
+            else if task.ghKey != nil { gh.open(task) }
+        }
+        .draggable(store.targets(task.id).map { $0.uuidString }.joined(separator: "\n")) {
+            let n = store.targets(task.id).count
+            Text(n > 1 ? "\(n) card" : task.title).font(.system(size: 12)).foregroundColor(.white).lineLimit(2)
+                .padding(10)
+                .frame(maxWidth: 240, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.15)))
+        }
         .contextMenu {
             if task.ghKey != nil {
                 Button("Anteprima") { gh.open(task) }
@@ -3346,10 +3692,74 @@ struct TaskCard: View {
             Button("In corso") { store.setState(task.id, .doing) }
             Button("Fatto") { store.setState(task.id, .done) }
             Divider()
+            GroupMenuItems(task: task)
+            Divider()
             Button("Fai lavorare Codex…") { hub.runTask(task) }
             if task.result != nil { Button("Mostra il risultato") { hub.showResult(task) } }
             Divider()
             Button("Elimina") { store.deleteTask(task.id) }
+        }
+    }
+}
+
+struct TaskLine: View {
+    let task: TaskItem
+    @EnvironmentObject var gh: GitHub
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var hub: Hub
+    @State private var hover = false
+
+    private var t: TaskItem { task }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                store.setState(t.id, t.state == .done ? .todo : .done)
+            } label: {
+                Text(t.state == .done ? "☑" : "☐").font(mono(14))
+                    .foregroundColor(t.state == .done ? Theme.lime : Theme.muted)
+            }
+            .buttonStyle(.plain)
+            Text(t.title)
+                .font(.system(size: 13))
+                .strikethrough(t.state == .done)
+                .foregroundColor(t.state == .done ? Theme.muted : .white)
+            Spacer()
+            PickCircle(id: t.id, visible: hover)
+            if let k = t.ghKey {
+                Button {
+                    gh.open(t)
+                } label: {
+                    HStack(spacing: 6) {
+                        GHBadge(isPR: t.isPR)
+                        Text(k.split(separator: "/").last.map(String.init) ?? k)
+                            .font(mono(10)).foregroundColor(Theme.muted).lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            if let n = store.projectName(t.projectID) {
+                Text(n).font(mono(10)).foregroundColor(Theme.muted)
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .modifier(HoverGlow())
+        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.lime.opacity(store.picked.contains(t.id) ? 0.1 : 0)))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .onTapGesture {
+            if NSEvent.modifierFlags.contains(.command) || (!store.picked.isEmpty && t.ghKey == nil) { store.togglePick(t.id) }
+            else if t.ghKey != nil { gh.open(t) }
+        }
+        .draggable(store.targets(t.id).map { $0.uuidString }.joined(separator: "\n"))
+        .contextMenu {
+            Button("In corso") { store.setState(t.id, .doing) }
+            GroupMenuItems(task: t)
+            Divider()
+            Button("Fai lavorare Codex…") { hub.runTask(t) }
+            if t.result != nil { Button("Mostra il risultato") { hub.showResult(t) } }
+            Button("Elimina") { store.deleteTask(t.id) }
         }
     }
 }
@@ -3367,44 +3777,15 @@ struct TaskList: View {
                     let items = tasks.filter { $0.state == st }
                     if !items.isEmpty {
                         sectionTitle(st.title.uppercased()).padding(.top, 10).padding(.bottom, 4)
-                        ForEach(items) { t in
-                            HStack(spacing: 10) {
-                                Button {
-                                    store.setState(t.id, t.state == .done ? .todo : .done)
-                                } label: {
-                                    Text(t.state == .done ? "☑" : "☐").font(mono(14))
-                                        .foregroundColor(t.state == .done ? Theme.lime : Theme.muted)
+                        ForEach(store.entries(items)) { e in
+                            switch e {
+                            case .single(let t):
+                                TaskLine(task: t)
+                            case .group(let g, let list):
+                                TaskGroupBox(group: g, state: st, tasks: list) {
+                                    ForEach(list) { TaskLine(task: $0) }
                                 }
-                                .buttonStyle(.plain)
-                                Text(t.title)
-                                    .font(.system(size: 13))
-                                    .strikethrough(t.state == .done)
-                                    .foregroundColor(t.state == .done ? Theme.muted : .white)
-                                Spacer()
-                                if let k = t.ghKey {
-                                    Button {
-                                        gh.open(t)
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            GHBadge(isPR: t.isPR)
-                                            Text(k.split(separator: "/").last.map(String.init) ?? k)
-                                                .font(mono(10)).foregroundColor(Theme.muted).lineLimit(1)
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                if let n = store.projectName(t.projectID) {
-                                    Text(n).font(mono(10)).foregroundColor(Theme.muted)
-                                }
-                            }
-                            .padding(.vertical, 6)
-                            .padding(.horizontal, 8)
-                            .modifier(HoverGlow())
-                            .contextMenu {
-                                Button("In corso") { store.setState(t.id, .doing) }
-                                Button("Fai lavorare Codex…") { hub.runTask(t) }
-                                if t.result != nil { Button("Mostra il risultato") { hub.showResult(t) } }
-                                Button("Elimina") { store.deleteTask(t.id) }
+                                .padding(.vertical, 3)
                             }
                         }
                     }
@@ -3750,18 +4131,38 @@ extension Store {
         return added
     }
 
-    // Rilascio su una colonna: una card esistente (UUID) oppure una voce GitHub ("gh:owner/repo#12").
-    func drop(_ payload: String, on state: TaskState, github: [GHItem]) {
-        if payload.hasPrefix("gh:") {
-            let key = String(payload.dropFirst(3))
-            if let t = data.tasks.first(where: { $0.ghKey == key }) {
-                setState(t.id, state)
-            } else if let it = github.first(where: { $0.key == key }) {
-                addGitHub([it], state: state)
+    // Cosa si sta rilasciando: card (UUID), voci GitHub ("gh:owner/repo#12", create se mancano)
+    // o la parte di un gruppo presa da una colonna ("group:<id>:<stato>"). Più voci vanno a capo.
+    private func dropped(_ payload: String, state: TaskState, github: [GHItem]) -> [UUID] {
+        payload.split(separator: "\n").map(String.init).flatMap { p -> [UUID] in
+            if p.hasPrefix("gh:") {
+                let key = String(p.dropFirst(3))
+                if !hasGitHub(key), let it = github.first(where: { $0.key == key }) { addGitHub([it], state: state) }
+                return data.tasks.filter { $0.ghKey == key }.map { $0.id }
             }
-        } else if let id = UUID(uuidString: payload) {
-            setState(id, state)
+            if p.hasPrefix("group:") {
+                let parts = p.split(separator: ":").map(String.init)
+                guard parts.count == 3, let id = UUID(uuidString: parts[1]) else { return [] }
+                return members(id).filter { $0.state.rawValue == parts[2] }.map { $0.id }
+            }
+            return UUID(uuidString: p).map { [$0] } ?? []
         }
+    }
+
+    func drop(_ payload: String, on state: TaskState, github: [GHItem]) {
+        let ids = dropped(payload, state: state, github: github)
+        // Lasciata fuori dal riquadro ma nella stessa colonna: la card esce dal gruppo.
+        let out = payload.contains(":") ? [] : data.tasks.filter { ids.contains($0.id) && $0.state == state && $0.groupID != nil }.map { $0.id }
+        if !out.isEmpty { assign(out, to: nil) }
+        setState(ids, state)
+        picked = []
+    }
+
+    // Dentro un gruppo: la card entra nel gruppo e, se la colonna è un'altra, cambia anche stato.
+    func drop(_ payload: String, into id: UUID, state: TaskState?, github: [GHItem]) {
+        let ids = dropped(payload, state: state ?? .todo, github: github)
+        if let s = state { setState(ids, s) }
+        assign(ids, to: id)
     }
 
     func hasGitHub(_ key: String) -> Bool {
@@ -4728,6 +5129,7 @@ extension Store {
             if let p = projectName(t.projectID) { s += " · \(p)" }
             if let k = t.ghKey { s += " · \(t.isPR ? "PR" : "issue") \(k)" }
             if let u = t.url { s += " <\(u)>" }
+            if let g = group(t.groupID) { s += " · gruppo: \(g.name)" }
             if done, let d = t.doneAt { s += " · completato \(Store.stamp.string(from: d))" }
             else { s += " · creato \(Store.stamp.string(from: t.created))" }
             return s
@@ -4750,6 +5152,7 @@ extension Store {
             if let p = projectName(t.projectID) { r["project"] = p }
             if let d = t.doneAt { r["doneAt"] = iso.string(from: d) }
             if let k = t.ghKey { r["github"] = k }
+            if let g = group(t.groupID) { r["group"] = g.name }
             if let u = t.url { r["url"] = u }
             return r
         }

@@ -9,7 +9,7 @@ Plancia docks the **real** app windows, not web versions. The interface is in It
 ## What it does
 
 - **Tabs for real apps.** Codex, Claude, Warp or any other app, docked in one window. Several Codex or Claude accounts can stay open at once, each with its own profile.
-- **A dashboard.** Projects, a kanban board, a list view, and export to Markdown or JSON.
+- **A dashboard.** Projects, a kanban board, a list view, named groups of tasks (by hand or by parent issue), and export to Markdown or JSON.
 - **GitHub.** Open issues and pull requests that concern you, with a preview of description, files and comments. Drag one onto the board to add it.
 - **Codex on a task.** Starts `codex exec` on a card, in the matching project folder, after you confirm.
 - **Local servers and memory.** Shows the servers your apps left running and how much memory each profile uses.
