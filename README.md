@@ -60,8 +60,8 @@ The sidebar has a **Plancia** section above your projects, with a new chat and t
 Write, or dictate with macOS dictation, what you want in plain words: *"on the shop, Claude designs the checkout, Codex connects the data, then Claude reviews it"*. Plancia prepares the task: title, project, repositories and who does what. You can change it by replying, start it, or keep it in *Da fare*. If the task is already on the board, it reuses that card.
 
 - **Projects** are sets of repositories, recognised by name. You can also pick one from the menu.
-- **Workflows** can be saved by name and loaded again from the menu or by naming them in the chat.
-- **Modifica** opens the manual editor, where you reorder steps and choose repositories. Without a model API key, this editor replaces the chat.
+- **Workflows** are reusable chains. Describe one and give it a name: it is saved right away, and you can edit its steps on the spot. Load it again from the menu or by naming it in the chat.
+- **Everything on the card is editable:** request, project, steps and their order. *cambia* opens the manual editor, where you choose repositories. Without a model API key, this editor replaces the chat.
 
 **Avvia** opens a new chat in the first tab with the request already typed. You press Return and follow it there. The card follows that chat from start to finish. Click a card to go back to its chat. Codex chats open through its documented link. Claude Desktop has no documented link for existing Code sessions, so depending on its version you may only land on the Claude tab.
 

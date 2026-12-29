@@ -3494,6 +3494,7 @@ final class PlannerAgent: ObservableObject {
         var plan: Plan?
         var projectID: UUID?        // scelto dal menu: vale più di quello capito
         var combo: UUID?            // workflow scelto dal menu
+        var flow: UUID?             // workflow creato in questa chat, mostrato al posto della task
         var updated = Date()
         var renamed: Bool?
     }
@@ -3510,6 +3511,13 @@ final class PlannerAgent: ObservableObject {
     init(hub: Hub) {
         self.hub = hub
         if let d = try? Data(contentsOf: PlannerAgent.file), let l = try? JSONDecoder().decode([Chat].self, from: d) { chats = l }
+        // Workflow descritti quando la chat sapeva preparare solo task.
+        for n in chats.indices {
+            if let w = chats[n].combo, let q = chats[n].plan, !q.sent, q.taskID == nil, q.projectID == nil, q.title.lowercased().hasPrefix("workflow") {
+                chats[n].flow = w
+                chats[n].plan = nil
+            }
+        }
         hub.regia.finished = { [weak self] d, id, sent in
             guard let self = self, let c = d.chat else { return }
             self.change(c) { x in
@@ -3587,6 +3595,23 @@ final class PlannerAgent: ObservableObject {
         }
     }
 
+    // Ritocchi fatti direttamente nella scheda.
+    func edit(_ f: (inout Plan) -> Void) {
+        change(chat.id) { c in
+            guard var p = c.plan, !p.sent else { return }
+            f(&p)
+            c.plan = p
+        }
+    }
+
+    func edit(flow id: UUID, _ f: (inout Combo) -> Void) {
+        var l = Combo.load()
+        guard let i = l.firstIndex(where: { $0.id == id }) else { return }
+        f(&l[i])
+        Combo.save(l)
+        combos = l
+    }
+
     func save(as name: String) { if let l = chat.plan?.steps { save(name, l, in: chat.id) } }
 
     private func save(_ name: String, _ l: [ComboStep], in id: UUID) {
@@ -3606,7 +3631,7 @@ final class PlannerAgent: ObservableObject {
     private func draft(_ c: Chat) -> RegiaDraft? { c.plan?.draft(c.id, hub?.regia.folders ?? []) }
     func start() { if let d = draft(chat) { hub?.regia.start(d) } }
     func keep() { if let d = draft(chat) { hub?.regia.keep(d) } }
-    func edit() { if let d = draft(chat) { hub?.regia.edit(d) } }
+    func panel() { if let d = draft(chat) { hub?.regia.edit(d) } }
 
     // MARK: conversazione
 
@@ -3661,6 +3686,7 @@ final class PlannerAgent: ObservableObject {
             "regole": UserDefaults.standard.string(forKey: "regia.rules") ?? "",
             "conversazione": chat.messages.filter { !$0.failed }.suffix(14).map { ["chi": $0.mine ? "utente" : "plancia", "testo": String($0.text.prefix(3000))] }
         ]
+        if let f = combos.first(where: { $0.id == chat.flow }) { data["workflow_aperto"] = ["nome": f.name, "passi": steps(f.steps)] as [String: Any] }
         if let p = chat.plan {
             var now: [String: Any] = ["titolo": p.title, "richiesta": p.prompt, "tipo": p.kind.rawValue, "progetto": store.projectName(p.projectID) ?? "", "passi": steps(p.steps)]
             if let n = cards.firstIndex(where: { $0.id == p.taskID }) { now["card"] = n }
@@ -3676,13 +3702,14 @@ final class PlannerAgent: ObservableObject {
         \(String(decoding: j, as: UTF8.self))
         Rispondi all'ultimo messaggio dell'utente solo con un oggetto JSON:
         {"risposta": una o due frasi, senza ripetere il piano che l'utente vede già e senza citare numeri di card o id,
-         "azione": "piano" se c'è una task da preparare o cambiare, "avvia" solo se l'ultimo messaggio chiede chiaramente di partire, "salva" se chiede di tenerla in Da fare per dopo, altrimenti "niente",
+         "azione": "workflow" se l'utente descrive o cambia una catena da riusare senza un lavoro concreto da fare (in quel caso task è null), "piano" se c'è una task da preparare o cambiare, "avvia" solo se l'ultimo messaggio chiede chiaramente di partire, "salva" se chiede di tenerla in Da fare per dopo, altrimenti "niente",
          "task": null se non c'è una task, altrimenti {"card": numero della card se è già in elenco, altrimenti null, "titolo": massimo 8 parole, "richiesta": cosa fare, completa e scritta per chi la esegue, senza aggiungere requisiti non detti,
            "tipo": "design" per aspetto, interfaccia, testi o pagine, "code" per logica, dati, bug, infrastruttura, "review" per rivedere codice già scritto, altrimenti "other",
            "progetto": nome del progetto o null, "repository": quello da cui partire o null,
            "workflow": nome del workflow salvato se l'utente lo chiede, altrimenti null,
            "passi": [{"istanza": id, "cosa": cosa fa in quel passo}] nell'ordine voluto, solo se l'utente ha detto chi deve farlo o in che ordine; altrimenti [] e sceglie Plancia},
          "appunti": [{"titolo", "progetto"}] solo se chiede di segnare più cose da fare insieme, altrimenti [],
+         "workflow": solo con azione "workflow", altrimenti null: {"nome": quello detto dall'utente, senza la parola "workflow", oppure uno breve, "modifica_di": nome del workflow salvato da cambiare o null, "passi": tutti i passi nell'ordine, [{"istanza": id, "cosa": cosa fa}]},
          "salva_workflow": nome con cui salvare la catena se lo chiede, altrimenti null}
         Fai una domanda solo se senza risposta non sapresti cosa fare. Se cambia un dettaglio, riporta la task intera con il resto invariato.
         """
@@ -3715,6 +3742,37 @@ final class PlannerAgent: ObservableObject {
         let action = clean(o["azione"])
         var reply = clean(o["risposta"])
 
+        func chain(_ v: Any?) -> [ComboStep] {
+            let people = regia.instances()
+            return (v as? [[String: Any]] ?? []).compactMap { s -> ComboStep? in
+                let id = clean(s["istanza"])
+                guard let i = people.first(where: { $0.name == id }) ?? people.first(where: { $0.kind.rawValue == id.lowercased() }) else { return nil }
+                return ComboStep(agent: i.kind.rawValue, what: clean(s["cosa"]), instance: i.name)
+            }
+        }
+
+        // Un workflow nuovo si salva subito: niente progetto, niente avvio.
+        if action == "workflow", let w = o["workflow"] as? [String: Any] {
+            let l = chain(w["passi"])
+            let name = String((clean(w["nome"]).isEmpty ? "Workflow" : clean(w["nome"])).prefix(40))
+            let from = clean(w["modifica_di"]).lowercased()
+            if l.isEmpty { answer(id, Message(mine: false, text: reply.isEmpty ? "Dimmi chi fa cosa, nell'ordine." : reply)); return }
+            var all = Combo.load()
+            let at = all.firstIndex(where: { !from.isEmpty && $0.name.lowercased() == from }) ?? all.firstIndex(where: { $0.name.lowercased() == name.lowercased() })
+            let saved: Combo
+            if let i = at { all[i].name = name; all[i].steps = l; saved = all[i] } else { saved = Combo(name: name, steps: l); all.append(saved) }
+            Combo.save(all)
+            combos = all
+            change(id) { c in
+                c.flow = saved.id
+                c.combo = saved.id
+                if c.plan?.sent != true { c.plan = nil }
+                if c.renamed != true { c.title = saved.name }
+            }
+            answer(id, Message(mine: false, text: reply.isEmpty ? "Salvato." : reply))
+            return
+        }
+
         let notes = (o["appunti"] as? [[String: Any]] ?? []).prefix(20)
         for n in notes where !clean(n["titolo"]).isEmpty {
             store.data.tasks.append(TaskItem(title: String(clean(n["titolo"]).prefix(120)), projectID: project(n["progetto"]) ?? projectID ?? store.selectedProject))
@@ -3738,12 +3796,7 @@ final class PlannerAgent: ObservableObject {
             d.read = d.prompt
             d.thinking = false
             // Chi lo fa: quello che hai detto, poi il workflow, poi la catena già pronta, infine le tue quote.
-            let people = regia.instances()
-            let said = (t["passi"] as? [[String: Any]] ?? []).compactMap { s -> ComboStep? in
-                let id = clean(s["istanza"])
-                guard let i = people.first(where: { $0.name == id }) ?? people.first(where: { $0.kind.rawValue == id.lowercased() }) else { return nil }
-                return ComboStep(agent: i.kind.rawValue, what: clean(s["cosa"]), instance: i.name)
-            }
+            let said = chain(t["passi"])
             let named = combos.first(where: { $0.name.lowercased() == clean(t["workflow"]).lowercased() })
             if let c = named { d.steps = Regia.copy(c.steps); d.touched = true; change(id) { $0.combo = c.id } }
             else if !said.isEmpty { d.steps = said; d.touched = true }
@@ -3758,7 +3811,7 @@ final class PlannerAgent: ObservableObject {
             if let l = plan?.steps { save(n, l, in: id) } else { reply = "Per salvarlo mi serve prima una catena: dimmi chi fa cosa." }
         }
         if reply.isEmpty { reply = plan == nil ? "Fatto." : "Ecco la task." }
-        change(id) { $0.plan = plan }
+        change(id) { $0.plan = plan; if o["task"] is [String: Any] { $0.flow = nil } }
         answer(id, Message(mine: false, text: reply))
         guard let d = plan?.draft(id, regia.folders) else { return }
         // Parte da sola solo se stai ancora guardando questa chat.
@@ -3876,6 +3929,98 @@ struct UIItem<Content: View>: View {
     }
 }
 
+// Chi fa cosa, dall'alto in basso. Si modifica sul posto: istanza, testo, ordine.
+struct StepsList: View {
+    @ObservedObject var regia: Regia
+    let steps: [ComboStep]
+    let locked: Bool
+    let set: ([ComboStep]) -> Void
+
+    private func move(_ a: Int, _ b: Int) {
+        guard steps.indices.contains(a), steps.indices.contains(b), a != b else { return }
+        var l = steps
+        let x = l.remove(at: a)
+        l.insert(x, at: b)
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { set(l) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(steps.enumerated()), id: \.element.id) { n, s in
+                StepRow(regia: regia, step: s, index: n, count: steps.count, locked: locked,
+                        change: { x in var l = steps; l[n] = x; set(l) },
+                        remove: { withAnimation(.easeOut(duration: 0.15)) { set(steps.filter { $0.id != s.id }) } },
+                        move: { move(n, $0) },
+                        drop: { id in if let a = steps.firstIndex(where: { $0.id == id }) { move(a, n) } })
+                if n < steps.count - 1 { Rectangle().fill(UI.border).frame(height: 1).padding(.leading, 46) }
+            }
+            if !locked {
+                if !steps.isEmpty { Rectangle().fill(UI.border).frame(height: 1) }
+                HStack(spacing: 14) {
+                    ForEach(regia.instances()) { i in
+                        Button { withAnimation(.easeOut(duration: 0.15)) { set(steps + [ComboStep(agent: i.kind.rawValue, what: "", instance: i.name)]) } } label: {
+                            HStack(spacing: 6) { Image(systemName: "plus").font(.system(size: 9, weight: .bold)); AppIcon(inst: i, size: 14); Text(i.title) }
+                                .font(.system(size: 12)).foregroundColor(UI.muted).frame(height: 34).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("Aggiungi un passo: " + i.title + " " + i.displayName)
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
+    }
+}
+
+struct StepRow: View {
+    @ObservedObject var regia: Regia
+    let step: ComboStep
+    let index: Int
+    let count: Int
+    let locked: Bool
+    let change: (ComboStep) -> Void
+    let remove: () -> Void
+    let move: (Int) -> Void
+    let drop: (UUID) -> Void
+    @State private var hover = false
+    @State private var over = false
+
+    var body: some View {
+        let inst = regia.instance(step)
+        HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                if let i = inst { AppIcon(inst: i, size: 24) } else { AgentIcon(kind: step.agent == "codex" ? .codex : .claude, size: 24) }
+                Text(inst?.title ?? Regia.name(step.agent)).font(.system(size: 13, weight: .medium)).foregroundColor(UI.fg).lineLimit(1)
+                    .frame(width: 58, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+            .help(locked ? (inst?.displayName ?? "") : (inst?.displayName ?? "") + " · trascina per spostare")
+            .draggable("passo:" + step.id.uuidString)
+            TextField(Combo.usual(index, of: count).lowercased(), text: Binding(get: { step.what }, set: { v in var x = step; x.what = v; change(x) }), axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: 13)).foregroundColor(Color(white: 0.8)).lineLimit(1...4).disabled(locked)
+            if !locked {
+                HStack(spacing: 2) {
+                    if count > 1 {
+                        IconButton(symbol: "chevron.up", help: "Prima", size: 9) { move(index - 1) }.disabled(index == 0).opacity(index == 0 ? 0.25 : 1)
+                        IconButton(symbol: "chevron.down", help: "Dopo", size: 9) { move(index + 1) }.disabled(index == count - 1).opacity(index == count - 1 ? 0.25 : 1)
+                    }
+                    IconButton(symbol: "xmark", help: "Togli", size: 9) { remove() }
+                }
+                .opacity(hover ? 1 : 0.35)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Color.white.opacity(over ? 0.07 : 0))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .dropDestination(for: String.self) { l, _ in
+            guard !locked, let t = l.first, t.hasPrefix("passo:"), let id = UUID(uuidString: String(t.dropFirst(6))) else { return false }
+            drop(id)
+            return true
+        } isTargeted: { over = $0 && !locked }
+    }
+}
+
 // La chat con Plancia, a tutta pagina.
 struct AgentPage: View {
     @ObservedObject var agent: PlannerAgent
@@ -3911,46 +4056,72 @@ struct AgentPage: View {
         .id(m.id)
     }
 
+    private func surface<C: View>(@ViewBuilder _ c: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 16) { c() }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(UI.card))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
+    }
+
+    // Un workflow: nome e passi, già salvato. Le modifiche valgono subito.
+    private func flowCard(_ w: Combo) -> some View {
+        surface {
+            HStack(spacing: 8) {
+                Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 13)).foregroundColor(Theme.lime)
+                TextField("nome", text: Binding(get: { w.name }, set: { v in agent.edit(flow: w.id) { $0.name = v } }))
+                    .textFieldStyle(.plain).font(.system(size: 15, weight: .semibold)).foregroundColor(UI.fg)
+                HStack(spacing: 5) { Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)); Text("Salvato") }
+                    .font(.system(size: 11, weight: .medium)).foregroundColor(Theme.lime)
+                IconButton(symbol: "trash", help: "Elimina il workflow", size: 11) { agent.forget(w) }
+            }
+            StepsList(regia: regia, steps: w.steps, locked: false) { l in agent.edit(flow: w.id) { $0.steps = l } }
+            Text("Scrivi qui sotto un lavoro da fare: lo preparo con questo workflow.").font(.system(size: 12)).foregroundColor(UI.muted)
+        }
+    }
+
     @ViewBuilder private func planCard(_ d: PlannerAgent.Plan) -> some View {
         let repos = regia.repos(d.projectID)
         let task = store.data.tasks.first(where: { $0.id == d.taskID })
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(d.title.isEmpty ? "Nuova task" : d.title).font(.system(size: 15, weight: .semibold)).foregroundColor(UI.fg)
-                Spacer()
-                if d.sent, let t = task { AgentLine(task: t) }
-                else if task != nil { Text("già in lavagna").font(.system(size: 11)).foregroundColor(UI.muted) }
+        let same = agent.combos.first(where: { w in w.steps.count == d.steps.count && zip(w.steps, d.steps).allSatisfy { $0.agent == $1.agent && $0.what == $1.what } })
+        surface {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(d.title.isEmpty ? "Nuova task" : d.title).font(.system(size: 15, weight: .semibold)).foregroundColor(UI.fg)
+                    Spacer()
+                    if d.sent, let t = task { AgentLine(task: t) }
+                    else if task != nil { Text("già in lavagna").font(.system(size: 11)).foregroundColor(UI.muted) }
+                }
+                TextField("cosa c'è da fare", text: Binding(get: { d.prompt }, set: { v in agent.edit { $0.prompt = v } }), axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 13)).foregroundColor(UI.muted).lineLimit(1...8).disabled(d.sent)
             }
-            if d.prompt != d.title {
-                Text(d.prompt).font(.system(size: 12.5)).foregroundColor(UI.muted).lineSpacing(2).lineLimit(4).fixedSize(horizontal: false, vertical: true).help(d.prompt)
-            }
-            HStack(spacing: 6) {
-                if let p = store.data.projects.first(where: { $0.id == d.projectID }) {
-                    UIBadge { ProjectIcon(project: p, size: 13); Text(p.name).foregroundColor(UI.fg) }
-                } else { UIBadge { Text("scegli il progetto").foregroundColor(Theme.amber) } }
-                ForEach(repos.prefix(4), id: \.path) { f in UIBadge { Text(f.name) } }
-                if repos.count > 4 { UIBadge { Text("+\(repos.count - 4)") } }
-                UIBadge { Text(d.kind.title) }
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(d.steps.enumerated()), id: \.element.id) { n, s in
-                        if n > 0 { Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold)).foregroundColor(UI.muted) }
-                        HStack(spacing: 9) {
-                            if let i = regia.instance(s) { AppIcon(inst: i, size: 22) } else { AgentIcon(kind: s.agent == "codex" ? .codex : .claude, size: 22) }
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(regia.instance(s)?.title ?? Regia.name(s.agent)).font(.system(size: 12, weight: .medium)).foregroundColor(UI.fg)
-                                Text(s.what.isEmpty ? Combo.usual(n, of: d.steps.count) : s.what).font(.system(size: 11)).foregroundColor(UI.muted)
-                                    .lineLimit(2, reservesSpace: true).frame(width: 190, alignment: .leading)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    ForEach(store.data.projects) { p in
+                        let on = p.id == d.projectID
+                        if on || !d.sent {
+                            Button { agent.pick(project: p.id) } label: {
+                                HStack(spacing: 7) { ProjectIcon(project: p, size: 15); Text(p.name) }
+                                    .font(.system(size: 12.5, weight: on ? .medium : .regular)).foregroundColor(on ? UI.fg : UI.muted)
+                                    .padding(.horizontal, 10).frame(height: 30)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(on ? UI.accent : .clear))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain).disabled(d.sent)
                         }
-                        .padding(.horizontal, 10).padding(.vertical, 8)
-                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(UI.border, lineWidth: 1))
-                        .help(s.what)
                     }
                 }
-                .padding(1)
+                if d.projectID == nil { Text("Scegli il progetto per partire").font(.system(size: 11)).foregroundColor(Theme.amber) }
+                else {
+                    HStack(spacing: 8) {
+                        Text(repos.isEmpty ? "Nessun repository trovato" : repos.map { $0.name }.joined(separator: ", ")).foregroundColor(UI.muted).lineLimit(1).truncationMode(.tail)
+                        if !d.sent { Button("cambia") { agent.panel() }.buttonStyle(.plain).foregroundColor(Theme.lime) }
+                    }
+                    .font(.system(size: 11))
+                }
             }
+            StepsList(regia: regia, steps: d.steps, locked: d.sent) { l in agent.edit { $0.steps = l; $0.touched = true } }
             if !d.touched && !d.reason.isEmpty { Text(d.reason).font(.system(size: 11)).foregroundColor(UI.muted) }
             if d.steps.count > 1 && !bridge { BridgeRow() }
             if let n = regia.note { Text(n).font(.system(size: 12)).foregroundColor(Theme.amber) }
@@ -3958,40 +4129,39 @@ struct AgentPage: View {
                 if d.sent {
                     if let t = task { Button("Apri la chat") { hub.openChat(t, agent: d.steps.first?.agent) }.buttonStyle(UIButton(look: .primary)) }
                 } else {
-                Button { agent.start() } label: { HStack(spacing: 6) { Image(systemName: "play.fill").font(.system(size: 9)); Text("Avvia") } }
-                    .buttonStyle(UIButton(look: .primary)).disabled(repos.isEmpty || d.steps.isEmpty || agent.busy)
-                Button("Modifica") { agent.edit() }.buttonStyle(UIButton())
-                Button(task == nil ? "Salva in Da fare" : "Aggiorna la card") { agent.keep() }.buttonStyle(UIButton(look: .ghost))
+                    Button { agent.start() } label: { HStack(spacing: 6) { Image(systemName: "play.fill").font(.system(size: 9)); Text("Avvia") } }
+                        .buttonStyle(UIButton(look: .primary)).disabled(repos.isEmpty || d.steps.isEmpty || agent.busy)
+                    Button(task == nil ? "Salva in Da fare" : "Aggiorna la card") { agent.keep() }.buttonStyle(UIButton())
                 }
-                Spacer()
-                if naming {
+                Spacer(minLength: 8)
+                if let w = same {
+                    HStack(spacing: 6) { Image(systemName: "bookmark.fill").font(.system(size: 10)); Text(w.name) }
+                        .font(.system(size: 12)).foregroundColor(UI.muted).lineLimit(1).help("Workflow salvato")
+                } else if naming {
                     TextField("nome del workflow", text: $name).textFieldStyle(.plain).font(.system(size: 12.5)).frame(width: 150)
                         .padding(.horizontal, 10).frame(height: 32)
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
-                        .focused($nameFocus).onSubmit { saveName() }
-                    Button("Salva") { saveName() }.buttonStyle(UIButton())
-                } else if !d.steps.isEmpty {
+                        .focused($nameFocus).onSubmit { saveName() }.onExitCommand { naming = false }
+                    Button("Salva") { saveName() }.buttonStyle(UIButton()).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                } else if d.steps.count > 1 {
                     Button { naming = true; DispatchQueue.main.async { nameFocus = true } } label: {
-                        HStack(spacing: 6) { Image(systemName: "bookmark").font(.system(size: 10)); Text("Salva workflow") }
+                        HStack(spacing: 6) { Image(systemName: "bookmark").font(.system(size: 10)); Text("Salva come workflow") }
                     }
                     .buttonStyle(UIButton(look: .ghost))
                 }
             }
         }
-        .padding(16)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
-        .id("piano")
     }
 
     private var thread: some View {
         ScrollViewReader { r in
-            ScrollView {
+            ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(agent.chat.messages) { bubble($0) }
                     if agent.busy {
                         HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Ci penso…").font(.system(size: 13)).foregroundColor(UI.muted) }
-                    } else if let d = agent.chat.plan { planCard(d) }
+                    } else if let w = agent.combos.first(where: { $0.id == agent.chat.flow }) { flowCard(w) }
+                    else if let d = agent.chat.plan { planCard(d) }
                     Color.clear.frame(height: 1).id("fine")
                 }
                 .frame(maxWidth: 760, alignment: .leading)
@@ -4068,6 +4238,7 @@ struct AgentPage: View {
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(focus ? Color(white: 0.32) : UI.border, lineWidth: 1).allowsHitTesting(false))
         .frame(maxWidth: 760)
         .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity)
     }
 
     var body: some View {
@@ -4079,7 +4250,6 @@ struct AgentPage: View {
                 composer.zIndex(10)
                 Text("Preparo la task, scelgo il progetto e organizzo chi fa cosa. Parte solo quando lo dici tu.")
                     .font(.system(size: 12)).foregroundColor(UI.muted).padding(.top, 14)
-                Spacer()
                 Spacer()
             } else {
                 HStack {
