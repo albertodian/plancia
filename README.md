@@ -69,6 +69,8 @@ Spotify starts tracks and playlists from their link. Paste a link once and ask P
 
 Without a model API key, *Nuova chat* opens a manual editor instead.
 
+It can look for any Codex or Claude Code chat on this Mac, however old, by title or content. Chats that live in Claude's cloud have no copy on the Mac: Plancia reads their titles from the sidebar of the Claude window (which it brings to the front for a few seconds if needed), remembers them, and can open and read one when you ask. It can also find a folder by name and create a project from it.
+
 ### Projects
 
 *Nuovo progetto* lists the repositories found on your Mac: tick the ones you want and Plancia suggests a name. Right-click a project and choose *Modifica…* to change it.

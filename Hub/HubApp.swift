@@ -1875,6 +1875,7 @@ final class Hub: ObservableObject {
             if barWindow?.firstResponder is NSTextView { barWindow?.makeFirstResponder(nil) }
         }
         lastSelect = Date()
+        if let i = instances.first(where: { $0.id == id }), i.kind == .claude, let p = i.app?.processIdentifier { Finder.remember(p) }
         guard let id = id, let inst = instances.first(where: { $0.id == id }) else {
             if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
             barWindow?.makeKey()
@@ -3812,6 +3813,11 @@ final class PlannerAgent: ObservableObject {
         var l: [AIClient.Tool] = []
         l.append(.init(name: "leggi_chat", about: "Legge le ultime battute di una chat di Codex o Claude Code. Per sapere cosa ha fatto, cosa ha risposto o cosa aspetta.",
               schema: obj(["id": str("id della chat"), "battute": ["type": "integer", "description": "quante, da 2 a 30; di solito 8"]], ["id"])))
+        l.append(.init(name: "cerca_chat", about: "Cerca fra TUTTE le chat di Codex e Claude, anche vecchie, per titolo e contenuto, e fra quelle nel cloud di Claude. Usalo ogni volta che l'utente parla di una chat che non è fra le recenti. Prova anche con parole diverse prima di dire che non c'è.",
+              schema: obj(["testo": str("titolo o parole che la distinguono")], ["testo"])))
+        l.append(.init(name: "cerca_cartella", about: "Cerca una cartella o un repository sul Mac per nome. Usalo invece di chiedere all'utente dove sta un progetto.", schema: obj(["nome": str("nome o parte del nome")], ["nome"])))
+        l.append(.init(name: "crea_progetto", about: "Crea un progetto della lavagna con una o più cartelle, trovate con cerca_cartella o con la cartella di una chat. Se c'è una task in preparazione senza progetto, glielo assegna.",
+              schema: obj(["nome": str("nome del progetto"), "cartelle": ["type": "array", "items": ["type": "string"], "description": "percorsi completi"]], ["nome", "cartelle"])))
         l.append(.init(name: "vedi_modifiche", about: "Mostra cosa è cambiato in un repository: ramo, commit, file, contenuto. Sola lettura. Indica una chat, una card oppure un repository.",
               schema: obj(["chat": str("id della chat che ci ha lavorato"), "card": str("id della card"), "repository": str("nome del repository"), "file": str("solo questo file, percorso dentro il repository")])))
         l.append(.init(name: "vedi_github", about: "Dettagli aggiornati di una PR o issue.", schema: obj(["chiave": str("nel formato proprietario/repository#numero")], ["chiave"])))
@@ -3853,7 +3859,9 @@ final class PlannerAgent: ObservableObject {
     - Se un'azione è chiara, falla subito e di' in poche parole com'è andata. Non dire mai che hai fatto qualcosa se lo strumento non lo conferma.
     - Lo sviluppo non lo fai tu: prepari la task e la fai svolgere a Codex o Claude. La scheda della task è già visibile: non ripeterla.
     - Nei passi indica le istanze solo se l'utente ha detto chi deve lavorare o in che ordine. Altrimenti ometti "passi" e sceglie Plancia con le sue quote.
-    - Fai una domanda solo se senza risposta non sapresti cosa fare.
+    - Fai una domanda solo se senza risposta non sapresti cosa fare. Quello che puoi cercare non si chiede: per una chat usa cerca_chat, per una cartella cerca_cartella, per un progetto che manca crea_progetto. Lo stato elenca solo le cose recenti: non trovarle lì non vuol dire che non esistono.
+    - Plancia sei tu, cioè questa app. Se l'utente parla di lavorare su Plancia intende il tuo codice: la cartella è in "codice_di_plancia".
+    - Le chat nel cloud di Claude lavorano su un computer remoto: quello che hanno fatto può essere già su GitHub anche se la cartella sul Mac non è un repository. Prima di preparare un push, controlla cosa dice la chat.
     - Non mostrare id. Se qualcosa non puoi farla, dillo in una frase.
 
     Sicurezza
@@ -3929,6 +3937,7 @@ final class PlannerAgent: ObservableObject {
             },
             "scrivanie": hub.desks.flatMap { $0.desks }.map { $0.number }
         ]
+        if let p = Finder.source { o["codice_di_plancia"] = p }
         let rules = UserDefaults.standard.string(forKey: "regia.rules") ?? ""
         if !rules.isEmpty { o["regole_dell_utente"] = rules }
         if !Player.saved.isEmpty { o["salvati_su_spotify"] = Player.saved.keys.sorted() }
@@ -3999,6 +4008,35 @@ final class PlannerAgent: ObservableObject {
         }
     }
 
+    // Porta davanti Claude per qualche secondo, legge i titoli nella barra laterale e ti riporta dov'eri.
+    @MainActor private func peek() async -> [Finder.Cloud] {
+        guard let hub = hub, let i = hub.instances.first(where: { $0.kind == .claude && $0.app != nil }), let pid = i.app?.processIdentifier else { return Finder.known }
+        let was = hub.activeID, other = NSWorkspace.shared.frontmostApplication
+        hub.select(i.id)
+        i.app?.activate(options: [])
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        let l = await offMain { Finder.cloud([pid]) }
+        back(i, was, other)
+        return l
+    }
+
+    // Ti riporta dov'eri, a meno che intanto tu abbia cambiato tab.
+    @MainActor private func back(_ from: Instance, _ was: UUID?, _ other: NSRunningApplication?) {
+        guard let hub = hub, was != from.id, hub.activeID == from.id else { return }
+        hub.select(was)
+        if let o = other, o != NSRunningApplication.current, !hub.instances.contains(where: { $0.app == o }) { o.activate(options: []) }
+    }
+
+    // Porta davanti Claude su una chat del cloud, con il suo link ufficiale.
+    @MainActor private func openCloud(_ address: String) -> Instance? {
+        guard let hub = hub, let u = Finder.link(address), let i = hub.instances.first(where: { $0.kind == .claude }), let app = hub.knownAppURL(.claude) else { return nil }
+        let cold = i.app == nil
+        if hub.quick.open { hub.quick.hide(); NSApp.activate(ignoringOtherApps: true) }
+        hub.select(i.id)
+        hub.regia.send(u, app, i, wait: cold ? 5 : 0.3, tries: 30)
+        return i
+    }
+
     // Esegue uno strumento. Restituisce cosa dire al modello e, se ha cambiato qualcosa, cosa mostrare a te.
     @MainActor private func run(_ c: AIClient.Call, _ id: UUID, _ foreign: inout Bool) async -> (String, String?) {
         guard let hub = hub, let chat = chats.first(where: { $0.id == id }) else { return ("Chat chiusa", nil) }
@@ -4023,6 +4061,17 @@ final class PlannerAgent: ObservableObject {
             doing[id] = "Leggo la chat…"
             foreign = true
             let n = min(30, max(2, a["battute"] as? Int ?? 8)), key = s("id")
+            if key.hasPrefix("https://") {
+                // Sta nel cloud: si legge solo aprendola nella finestra di Claude.
+                let was = hub.activeID, other = NSWorkspace.shared.frontmostApplication
+                guard let i = openCloud(key) else { return ("Non riesco ad aprirla: Claude non è fra le tab.", nil) }
+                doing[id] = "La apro in Claude e leggo…"
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard let pid = i.app?.processIdentifier else { return ("Claude non si è aperto", nil) }
+                let t = await offMain { Finder.reading(pid, chars: 14_000) }
+                back(i, was, other)
+                return (t.isEmpty ? "La chat è aperta nella finestra di Claude, ma non riesco a leggerne il testo." : "Testo visibile nella finestra di Claude, parte finale della chat. Persona e assistente non sono distinti:\n\n" + t, "letta la chat in Claude")
+            }
             guard let x = await offMain({ Eyes.script(key, codexHomes: homes, last: n, chars: 14_000) }) else { return ("Chat non trovata", nil) }
             let live = hub.tracker.chats[key]?.busy == true
             var out = "Chat di " + Regia.name(x.agent) + (live ? ", ancora al lavoro." : ", ferma.")
@@ -4035,6 +4084,65 @@ final class PlannerAgent: ObservableObject {
             }
             for l in x.lines { out += "\n\n" + (l.mine ? "PERSONA: " : "ASSISTENTE: ") + l.text }
             return (out, nil)
+
+        case "cerca_chat":
+            doing[id] = "Cerco fra tutte le chat…"
+            foreign = true
+            let q = s("testo")
+            guard !q.isEmpty else { return ("Cosa cerco?", nil) }
+            let pids = hub.instances.filter { $0.kind == .claude }.compactMap { $0.app?.processIdentifier }
+            async let mine = offMain { Finder.chats(q, codexHomes: homes) }
+            async let far = offMain { Finder.match(q, Finder.known) }
+            var (l, w) = await (mine, far)
+            // Niente col titolo giusto: guardo l'elenco in Claude, che lo mostra solo quando è davanti.
+            if w.isEmpty, !pids.isEmpty, (l.first?.score ?? 0) < 30 {
+                doing[id] = "Guardo l'elenco in Claude…"
+                w = Finder.match(q, await peek())
+            }
+            l = Array(l.prefix(10))
+            var rows: [[String: String]] = w.prefix(6).map { ["id": $0.url, "app": "Claude, nel cloud", "titolo": $0.title] }
+            rows += l.prefix(10).map { h in
+                var x = ["id": h.id, "app": Regia.name(h.agent), "titolo": h.title]
+                if let d = h.cwd { x["cartella"] = d }
+                if let d = h.last { x["ultima"] = ago(d) }
+                return x
+            }
+            if rows.isEmpty {
+                return ("Nessuna chat con queste parole, né sul Mac né nella barra laterale di Claude" + (pids.isEmpty ? " (Claude è chiuso: aprilo e riprova)" : "") + ". Riprova con altre parole; se è una chat vecchia nel cloud di Claude, compare solo se è stata visibile nella barra laterale. La barra laterale di Claude deve essere aperta.", nil)
+            }
+            return ("Dalla più pertinente. Per leggerla o aprirla usa il suo id:\n" + ((try? JSONSerialization.data(withJSONObject: rows, options: [.withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) } ?? ""), nil)
+
+        case "cerca_cartella":
+            doing[id] = "Cerco la cartella…"
+            let q = s("nome"), known = regia.folders
+            let l = await offMain { Finder.folders(q, known: known) }
+            if l.isEmpty { return ("Nessuna cartella con questo nome", nil) }
+            let rows = l.map { f -> [String: Any] in
+                var x: [String: Any] = ["percorso": f.path, "repository_git": FileManager.default.fileExists(atPath: f.path + "/.git")]
+                if let m = f.remote { x["github"] = m }
+                if f.path == Finder.source { x["nota"] = "codice di Plancia" }
+                if let p = store.projectName(store.projectID(repo: f.remote, cwd: f.path)) { x["gia_nel_progetto"] = p }
+                return x
+            }
+            return ((try? JSONSerialization.data(withJSONObject: rows, options: [.withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) } ?? "", nil)
+
+        case "crea_progetto":
+            let n = String(s("nome").prefix(50)), home = NSHomeDirectory()
+            let paths = (a["cartelle"] as? [String] ?? []).map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.path }
+            guard !n.isEmpty, !paths.isEmpty else { return ("Servono nome e cartelle", nil) }
+            for p in paths {
+                var isDir: ObjCBool = false
+                guard p.hasPrefix(home + "/"), !p.hasPrefix(home + "/Library"), FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue else { return ("Cartella non valida: " + p, nil) }
+            }
+            if project(n) != nil { return ("C'è già un progetto con questo nome", nil) }
+            if foreign, !(await confirm(id, "Creare il progetto «\(n)»?", paths.joined(separator: "\n"), "Crea")) { return ("L'utente ha detto di no", nil) }
+            let wasOpen = store.agentOpen, before = store.selectedProject
+            regia.saveProject(nil, name: n, paths: paths)
+            store.agentOpen = wasOpen
+            store.selectedProject = before
+            let made = project(n)
+            change(id) { x in if x.plan?.sent == false, x.plan?.projectID == nil { x.plan?.projectID = made } }
+            return ("Creato" + (chat.plan?.sent == false && chat.plan?.projectID == nil ? " e assegnato alla task in preparazione" : ""), "creato il progetto «\(n)»")
 
         case "vedi_modifiche":
             doing[id] = "Guardo le modifiche…"
@@ -4097,9 +4205,12 @@ final class PlannerAgent: ObservableObject {
                 store.agentOpen = false
                 return ("La card non ha ancora una chat: mostro la lavagna", "aperta la lavagna")
             case "chat":
-                guard let x = hub.tracker.chats[v] else { return ("Chat non trovata fra quelle recenti", nil) }
-                hub.openChat(TaskItem(title: x.title ?? "", agents: [x.agent], sessions: [v]), session: v)
-                return ("Aperta", "aperta una chat di \(Regia.name(x.agent))")
+                if v.hasPrefix("https://") { return openCloud(v) == nil ? ("Non riesco ad aprirla: Claude non è fra le tab.", nil) : ("Aperta in Claude", "aperta la chat in Claude") }
+                var who = hub.tracker.chats[v]?.agent
+                if who == nil { who = await offMain { Eyes.script(v, codexHomes: homes, last: 2, chars: 100)?.agent } }
+                guard let w = who else { return ("Chat non trovata: cercala con cerca_chat", nil) }
+                hub.openChat(TaskItem(title: hub.tracker.chats[v]?.title ?? "", agents: [w], sessions: [v]), session: v)
+                return ("Aperta", "aperta una chat di \(Regia.name(w))")
             case "progetto":
                 let p = project(v)
                 if p == nil && !v.isEmpty && v.lowercased() != "tutti" { return ("Progetto non trovato", nil) }
@@ -7746,6 +7857,54 @@ enum ChatReader {
         return out.filter { !$0.skip && !$0.first.isEmpty && $0.last > since }
     }
 
+    // Tutte le chat, senza limite di età. Non passa dalla memoria del Tracker: può girare su un'altra coda.
+    private static let shelf = NSLock()
+    private static var old: [String: (Date, ChatInfo)] = [:]
+    static func everything(_ codexHomes: [String]) -> [ChatInfo] {
+        var names: [String: String] = [:], files: [(String, Bool)] = []
+        for h in codexHomes {
+            names.merge(codexTitles(h, all: true)) { a, _ in a }
+            if let e = fm.enumerator(atPath: h + "/sessions") { for case let f as String in e where f.hasSuffix(".jsonl") { files.append((h + "/sessions/" + f, false)) } }
+        }
+        names.merge(desktopNames()) { a, _ in a }
+        let root = NSHomeDirectory() + "/.claude/projects"
+        for d in (try? fm.contentsOfDirectory(atPath: root)) ?? [] {
+            for f in (try? fm.contentsOfDirectory(atPath: root + "/" + d)) ?? [] where f.hasSuffix(".jsonl") && !f.hasPrefix("agent-") { files.append((root + "/" + d + "/" + f, true)) }
+        }
+        var out = [ChatInfo?](repeating: nil, count: files.count)
+        let gate = NSLock()
+        DispatchQueue.concurrentPerform(iterations: files.count) { n in
+            autoreleasepool {
+                let (path, isClaude) = files[n]
+                guard let date = modified(path) else { return }
+                shelf.lock(); let kept = old[path]; shelf.unlock()
+                var c: ChatInfo
+                if let k = kept, k.0 == date { c = k.1 } else {
+                    guard let lines = read(path, claude: isClaude) else { return }
+                    c = isClaude ? claude(path, lines) : codex(path, lines)
+                    c.asked = String(c.asked.prefix(20_000))
+                    shelf.lock(); old[path] = (date, c); shelf.unlock()
+                }
+                c.title = names[c.id] ?? c.title
+                gate.lock(); out[n] = c; gate.unlock()
+            }
+        }
+        var seen = Set<String>()
+        return out.compactMap { $0 }.filter { !$0.skip && !$0.first.isEmpty && seen.insert($0.id).inserted }
+    }
+
+    private static func desktopNames() -> [String: String] {
+        let root = NSHomeDirectory() + "/Library/Application Support/Claude/claude-code-sessions"
+        guard let e = fm.enumerator(atPath: root) else { return [:] }
+        var out: [String: String] = [:]
+        for case let f as String in e where f.hasSuffix(".json") {
+            guard let d = fm.contents(atPath: root + "/" + f), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  let id = (o["cliSessionId"] ?? o["sessionId"]) as? String, let t = o["title"] as? String, !t.isEmpty else { continue }
+            out[id] = t
+        }
+        return out
+    }
+
     private static func modified(_ p: String) -> Date? { (try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date }
 
     private static func load(_ path: String, _ date: Date, _ parse: (String, [RawLine]) -> ChatInfo) -> ChatInfo? {
@@ -7823,10 +7982,10 @@ enum ChatReader {
         return out
     }
 
-    private static func codexTitles(_ home: String) -> [String: String] {
+    private static func codexTitles(_ home: String, all: Bool = false) -> [String: String] {
         guard let t = fm.contents(atPath: home + "/session_index.jsonl") else { return [:] }
         var out: [String: String] = [:]
-        for l in RawLine.split(t).suffix(500) {
+        for l in RawLine.split(t).suffix(all ? 20_000 : 500) {
             if let o = l.json, let id = o["id"] as? String, let n = o["thread_name"] as? String, !n.isEmpty { out[id] = n }
         }
         return out
@@ -10251,6 +10410,173 @@ enum Eyes {
         if !ok.isEmpty { s += "\n\nContenuto (può essere tagliato):\n" + String(git(["diff"] + hard + ["--unified=1", base, "--"] + ok.prefix(40)).prefix(9000)) }
         return s
     }
+}
+
+// MARK: - Trovare chat e cartelle, di qualsiasi età
+
+enum Finder {
+    struct Hit { var id: String; var agent: String; var title: String; var cwd: String?; var last: Date?; var score: Int }
+    // Una chat che sta nel cloud di Claude: sul Mac non ce n'è copia, si vede solo nella sua barra laterale.
+    struct Cloud: Codable, Equatable { var title: String; var url: String }
+
+    static func plain(_ s: String) -> String {
+        s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "it")).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+    }
+    private static let filler: Set<String> = ["la", "il", "lo", "le", "gli", "un", "una", "di", "da", "del", "della", "in", "su", "per", "con", "che", "chat", "si", "chiama", "the", "and", "of"]
+    static func words(_ s: String) -> [String] {
+        let l = plain(s).split(separator: " ").map(String.init), k = l.filter { !filler.contains($0) && $0.count > 1 }
+        return k.isEmpty ? l : k
+    }
+
+    // Il titolo pesa più del contenuto. Zero = non c'entra.
+    static func score(_ w: [String], title: String, body: String) -> Int {
+        guard !w.isEmpty else { return 0 }
+        let t = plain(title), b = plain(body)
+        let inTitle = w.filter { t.contains($0) }.count, any = w.filter { t.contains($0) || b.contains($0) }.count
+        if any * 3 < w.count * 2 { return 0 }          // almeno due parole su tre
+        return inTitle * 10 + any * 3 + (inTitle == w.count ? 30 : 0)
+    }
+
+    static func chats(_ text: String, codexHomes: [String]) -> [Hit] {
+        let w = words(text)
+        return ChatReader.everything(codexHomes).compactMap { c in
+            let title = c.title ?? String(c.first.prefix(90))
+            let n = score(w, title: title, body: [c.first, String(c.asked.prefix(20_000)), String(c.lastAgent.prefix(4000)), c.cwd ?? ""].joined(separator: " "))
+            return n == 0 ? nil : Hit(id: c.id, agent: c.agent, title: String(title.prefix(90)), cwd: c.cwd, last: c.last, score: n)
+        }
+        .sorted { $0.score != $1.score ? $0.score > $1.score : ($0.last ?? .distantPast) > ($1.last ?? .distantPast) }
+    }
+
+    // MARK: la finestra di Claude
+
+    private static func get(_ e: AXUIElement, _ k: String) -> CFTypeRef? {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(e, k as CFString, &v) == .success ? v : nil
+    }
+    private static func text(_ e: AXUIElement, _ k: String) -> String { (get(e, k) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    private static func kids(_ e: AXUIElement) -> [AXUIElement] { get(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+
+    // Percorre la finestra in ordine di lettura. `f` restituisce falso per non entrare in un elemento.
+    private static func walk(_ pid: pid_t, _ limit: Int, _ f: (AXUIElement, String) -> Bool) {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 1)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        defer { AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanFalse) }
+        // L'app prepara l'elenco solo quando glielo si chiede, e ci mette qualche secondo.
+        var wins: [AXUIElement] = []
+        for _ in 0..<14 {
+            usleep(700_000)
+            wins = get(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            var look = wins, k = 0
+            while let e = look.popLast(), k < 150 { k += 1; look += kids(e) }
+            if k >= 150 { break }
+        }
+        usleep(500_000)
+        var stack = Array(wins.reversed()), n = 0
+        let until = Date().addingTimeInterval(9)
+        while let e = stack.popLast(), n < limit, Date() < until {
+            n += 1
+            if f(e, text(e, kAXRoleAttribute)) { stack += kids(e).reversed() }
+        }
+    }
+
+    private static func inside(_ e: AXUIElement, _ depth: Int = 0) -> String {
+        let own = [text(e, kAXTitleAttribute), text(e, kAXDescriptionAttribute), text(e, kAXRoleAttribute) == "AXStaticText" ? text(e, kAXValueAttribute) : ""].first(where: { !$0.isEmpty }) ?? ""
+        if !own.isEmpty || depth > 5 { return own }
+        return kids(e).prefix(12).map { inside($0, depth + 1) }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    private static var file: URL { Hub.base.appendingPathComponent("chat-cloud.json") }
+    private static func isChat(_ u: URL) -> Bool {
+        (u.host ?? "").hasSuffix("claude.ai") && u.path.range(of: "^/(chat|code|task|cowork|epitaxy|local_sessions|session)[/_]?.*[A-Za-z0-9_-]{12,}$", options: .regularExpression) != nil
+    }
+
+    // Titoli e indirizzi nella barra laterale di Claude. Quelli visti restano ricordati, così l'elenco cresce.
+    static var known: [Cloud] { (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Cloud].self, from: $0) } ?? [] }
+    private static let gate = NSLock()
+    private static var looked = Date.distantPast
+    // Ogni tanto, con la tab di Claude in vista: serve per quando la finestra è su un'altra scrivania e macOS la nasconde.
+    static func remember(_ pid: pid_t) {
+        guard Date().timeIntervalSince(looked) > 600 else { return }
+        looked = Date()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { _ = cloud([pid]) }
+    }
+
+    static func cloud(_ pids: [pid_t]) -> [Cloud] {
+        gate.lock(); defer { gate.unlock() }
+        var all = known
+        let old = all
+        for p in pids {
+            var links = 0, seen = 0
+            walk(p, 9000) { e, role in
+                seen += 1
+                guard role == "AXLink" else { return role != "AXStaticText" }
+                links += 1
+                let u = (get(e, "AXURL") as? URL) ?? (get(e, "AXURL") as? NSURL).map { $0 as URL }
+                if let u = u, isChat(u) {
+                    let t = String(inside(e).prefix(160))
+                    if !t.isEmpty { all.removeAll { $0.url == u.absoluteString }; all.insert(Cloud(title: t, url: u.absoluteString), at: 0) }
+                }
+                return false
+            }
+            print("[trova] finestra di Claude:", seen, "elementi,", links, "link,", all.count, "chat note")
+        }
+        if all != old { try? JSONEncoder().encode(Array(all.prefix(2000))).write(to: file, options: .atomic) }
+        return all
+    }
+
+    static func match(_ text: String, _ l: [Cloud]) -> [Cloud] {
+        let w = words(text)
+        return l.map { ($0, score(w, title: $0.title, body: "")) }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }.map { $0.0 }
+    }
+
+    static func link(_ c: String) -> URL? {
+        guard let u = URL(string: c), isChat(u) else { return nil }
+        return URL(string: "claude://claude.ai" + u.path)
+    }
+
+    // Il testo della conversazione aperta adesso nella finestra, senza barra laterale e pulsanti.
+    static func reading(_ pid: pid_t, chars: Int) -> String {
+        var out: [String] = []
+        walk(pid, 14_000) { e, role in
+            let sub = text(e, kAXSubroleAttribute)
+            if ["AXButton", "AXLink", "AXMenuButton", "AXTextArea", "AXTextField", "AXToolbar"].contains(role) || ["AXLandmarkNavigation", "AXLandmarkComplementary", "AXLandmarkBanner"].contains(sub) {
+                // I link dentro una risposta fanno parte del testo.
+                if role == "AXLink", let u = get(e, "AXURL") as? URL, !isChat(u) { let t = inside(e); if !t.isEmpty { out.append(t) } }
+                return false
+            }
+            if role == "AXStaticText" { let t = text(e, kAXValueAttribute); if !t.isEmpty, out.last != t { out.append(t) }; return false }
+            return true
+        }
+        return String(out.joined(separator: "\n").suffix(chars))
+    }
+
+    // MARK: cartelle
+
+    static func folders(_ name: String, known: [WorkFolder]) -> [WorkFolder] {
+        let fm = FileManager.default, home = NSHomeDirectory(), q = plain(name).replacingOccurrences(of: " ", with: "")
+        guard q.count > 1 else { return [] }
+        var out = known.filter { plain($0.name + ($0.remote ?? "")).replacingOccurrences(of: " ", with: "").contains(q) }
+        if let own = source, "plancia".contains(q) || q.contains("plancia") { out.insert(WorkFolder(path: own, uses: 0, last: .distantPast, remote: WorkFolders.remote(of: own)), at: 0) }
+        let safe = name.filter { $0.isLetter || $0.isNumber || " -_.".contains($0) }
+        let hits = runTool("/usr/bin/mdfind", ["-onlyin", home, "kMDItemContentType == 'public.folder' && kMDItemFSName == '*\(safe)*'cd"], timeout: 12) ?? ""
+        for p in hits.split(separator: "\n").map(String.init) where !p.hasPrefix(home + "/Library/") && !p.contains("/node_modules/") && !p.contains("/.") && !out.contains(where: { $0.path == p }) {
+            out.append(WorkFolder(path: p, uses: 0, last: ((try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date) ?? .distantPast, remote: WorkFolders.remote(of: p)))
+        }
+        // Prima i nomi uguali, poi i percorsi più corti.
+        func rank(_ f: WorkFolder) -> Int { (f.path == source ? 0 : (plain(f.name).replacingOccurrences(of: " ", with: "") == q ? 1 : 2)) * 1000 + f.path.count }
+        return Array(out.sorted { rank($0) < rank($1) }.prefix(15))
+    }
+
+    // La cartella da cui è stata compilata questa Plancia, se esiste ancora.
+    static let source: String? = {
+        var d = (#filePath as NSString).deletingLastPathComponent
+        for _ in 0..<3 {
+            if ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).contains(where: { $0.hasSuffix(".xcodeproj") }) { return d }
+            d = (d as NSString).deletingLastPathComponent
+        }
+        return nil
+    }()
 }
 
 // Spotify si comanda con AppleScript: la prima volta macOS chiede il permesso.
