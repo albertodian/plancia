@@ -87,6 +87,16 @@ By default you press Return and decide when to move on. With **Automatico**, Pla
 
 You can repeat a step, skip ahead or stop at any time.
 
+### Quick chat
+
+⌘⇧Space slides a small chat up from the bottom of the screen, over any app. Esc, a click outside or switching app closes it; if the answer arrives later, you get it as a notification. The shortcut can be changed in Settings, General.
+
+### One dev server per project (optional)
+
+Agents tend to start a new dev server in every chat, each on its own port. With this switch on (servers panel, or Settings, General), Codex and Claude Code ask Plancia before running a command. If that command would start a dev server that is already running for the same folder and configuration, it is stopped and the agent is told which address to use. Duplicates that slip through are closed after three minutes without connections.
+
+It works through a `PreToolUse` hook added to `~/.codex/hooks.json` and `~/.claude/settings.json` (a copy of each existing file is kept next to it). Codex asks you to approve the hook once, in Settings, Hooks. If Plancia cannot tell what a command does, the command runs. Turning the switch off removes the hook.
+
 ### Notifications
 
 When Codex or Claude finishes, or needs you, while you are looking at something else, a notification slides in at the bottom right. Click it to open that chat. You can turn it and its sound off in the settings.

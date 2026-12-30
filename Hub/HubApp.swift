@@ -135,8 +135,10 @@ struct ServerInfo: Identifiable {
     let clients: Int
     let orphan: Bool
     let ownerID: UUID
-    let tree: [Int32]
+    var tree: [Int32]
     var reason: Reason?
+    var key: Guardia.Key?      // stesso valore = stesso server, chiunque l'abbia avviato
+    var root: Int32?
     var id: Int32 { pid }
 }
 
@@ -430,7 +432,14 @@ struct SystemSnapshot {
 
         // Duplicati: stesso profilo, stessa cartella di progetto, stesso comando. Resta il più recente.
         var groups: [String: [Int]] = [:]
-        for (i, s) in list.enumerated() where s.project != "?" {
+        let dev = Guardia.live(rows, ports: listen)
+        for i in list.indices {
+            guard let l = dev.first(where: { $0.tree.contains(list[i].pid) }) else { continue }
+            list[i].key = l.key
+            list[i].root = l.pid
+            list[i].tree = l.tree
+        }
+        for (i, s) in list.enumerated() where s.project != "?" && s.key == nil {
             groups["\(s.ownerID)|\(s.project)|\(s.command)", default: []].append(i)
         }
         var older = Set<Int>()
@@ -438,11 +447,17 @@ struct SystemSnapshot {
             let sorted = idxs.sorted { list[$0].age < list[$1].age }
             for i in sorted.dropFirst() { older.insert(i) }
         }
+        // Server di sviluppo uguali, anche se avviati da app diverse: resta quello in uso, altrimenti il primo nato.
+        for (_, same) in Dictionary(grouping: dev, by: { $0.key }) where same.count > 1 {
+            func used(_ l: Guardia.Live) -> Bool { let mine = list.filter { $0.root == l.pid }; return mine.isEmpty ? l.port != nil : mine.contains { $0.clients > 0 } }
+            let keep = same.first(where: used) ?? same[0]
+            for i in list.indices where list[i].root != keep.pid && same.contains(where: { $0.pid == list[i].root }) { older.insert(i) }
+        }
         for i in list.indices {
             let s = list[i]
             guard s.clients == 0 else { continue }      // se qualcuno è connesso, non si tocca
-            if s.orphan { list[i].reason = .orphan }
-            else if older.contains(i) { list[i].reason = .duplicate }
+            if older.contains(i) { list[i].reason = .duplicate }
+            else if s.orphan { list[i].reason = .orphan }
             else if s.age > 1800 { list[i].reason = .idle(s.age / 60) }
         }
 
@@ -1171,6 +1186,7 @@ final class Hub: ObservableObject {
     private let dockIcon = DockIcon()
     private(set) lazy var regia = Regia(hub: self)
     private(set) lazy var agent = PlannerAgent(hub: self)
+    private(set) lazy var quick = QuickChat(hub: self)
     private(set) lazy var flow = FlowEngine(hub: self)
     var codexHomes: [String] { Array(Set(instances.filter { $0.kind == .codex }.map { codexHome($0) } + [NSHomeDirectory() + "/.codex"])).sorted() }
 
@@ -1227,11 +1243,12 @@ final class Hub: ObservableObject {
             self?.undoAllDesktops()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refreshDesks() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refreshDesks(); self?.quick.bind() }
         // Se Plancia si è spostata, il ponte va riscritto con il nuovo percorso.
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             let exe = Bundle.main.executablePath
             self?.publishTargets()
+            if Guardia.on { Guardia.writeScript() }
             guard Bridge.on, UserDefaults.standard.string(forKey: "bridge.exe") != (exe ?? "") + "#2" else { return }
             self?.setBridgeQuietly()
             UserDefaults.standard.set((exe ?? "") + "#2", forKey: "bridge.exe")
@@ -2104,10 +2121,12 @@ final class Hub: ObservableObject {
         let order = instances.map { $0.id }
         sysQueue.async { [weak self] in
             let snap = SystemSnapshot.collect(roots: roots, names: names, order: order)
+            let stops = Guardia.stops()
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.sysBusy = false
                 self.apply(snap)
+                self.governServers(stops)
             }
         }
     }
@@ -2308,6 +2327,44 @@ final class Hub: ObservableObject {
     }
 
     func notify(_ title: String, _ text: String) { info(title, text) }
+
+    // Un solo server per progetto: Codex e Claude chiedono a Plancia prima di avviarne uno.
+    func setSolo(_ on: Bool, _ done: @escaping (String?) -> Void) {
+        let codex = codexHomes
+        var claude = instances.filter { $0.kind == .claude }.compactMap { claudeEnv($0)["CLAUDE_CONFIG_DIR"] }
+        claude.append(NSHomeDirectory() + "/.claude")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let problem = Guardia.connect(on, codexHomes: codex, claudeHomes: claude)
+            DispatchQueue.main.async {
+                if problem == nil { UserDefaults.standard.set(on, forKey: "solo.on") }
+                done(problem)
+            }
+        }
+    }
+
+    private var doubles: [Int32: Date] = [:]
+    private var lastStop: [String: Date] = [:]
+
+    // Racconta gli avvii fermati e chiude i doppioni che nessuno usa da tre minuti.
+    private func governServers(_ stops: [Guardia.Stop]) {
+        guard Guardia.on else { doubles = [:]; return }
+        for s in stops where Date().timeIntervalSince(s.at) < 120 && Date().timeIntervalSince(lastStop[s.dir] ?? .distantPast) > 60 {
+            lastStop[s.dir] = Date()
+            let name = (s.dir as NSString).lastPathComponent
+            Toasts.shared.show(.init(title: "Server doppio evitato", text: "\(Regia.name(s.who)) ne voleva un altro per \(name): usa quello già acceso" + (s.port.map { " su :\($0)" } ?? "") + ".", stays: 7, sound: false))
+        }
+        let twins = servers.filter { $0.reason == .duplicate && $0.key != nil }
+        doubles = doubles.filter { p, _ in twins.contains { $0.pid == p } }
+        var close: [ServerInfo] = []
+        for t in twins {
+            if let d = doubles[t.pid] { if Date().timeIntervalSince(d) > 180 { close.append(t) } } else { doubles[t.pid] = Date() }
+        }
+        guard !close.isEmpty else { return }
+        for t in close { doubles[t.pid] = nil }
+        stopServers(close)
+        let names = Set(close.map { $0.project }).sorted().joined(separator: ", ")
+        Toasts.shared.show(.init(title: close.count == 1 ? "Chiuso un server doppio" : "Chiusi \(close.count) server doppi", text: names + " · " + close.flatMap { $0.ports }.map { ":\($0)" }.joined(separator: " ") + ". Ne resta uno acceso.", stays: 7, sound: false))
+    }
 
     // Attiva o toglie il ponte fra Codex e Claude Code.
     func setBridge(_ on: Bool, _ done: @escaping (String?) -> Void) {
@@ -3506,6 +3563,9 @@ final class PlannerAgent: ObservableObject {
     @Published private(set) var doing: [UUID: String] = [:]      // cosa sta guardando adesso
     @Published private(set) var asks: [UUID: Ask] = [:]
     @Published var focus = 0
+    @Published var quick = Chat()                       // quella del pannello che sale dal basso
+    @Published var quickText = ""
+    @Published var quickFocus = 0
     @Published var combos = Combo.load()
     private weak var hub: Hub?
     private static var file: URL { Hub.base.appendingPathComponent("chat-plancia.json") }
@@ -3538,9 +3598,10 @@ final class PlannerAgent: ObservableObject {
     // Ogni modifica passa da qui, anche se intanto hai aperto un'altra chat.
     private func change(_ id: UUID, _ f: (inout Chat) -> Void) {
         var c: Chat
-        if chat.id == id { c = chat } else if let o = chats.first(where: { $0.id == id }) { c = o } else { return }
+        if chat.id == id { c = chat } else if let o = chats.first(where: { $0.id == id }) { c = o } else if quick.id == id { c = quick } else { return }
         f(&c)
         if chat.id == id { chat = c }
+        if quick.id == id { quick = c }
         guard !c.messages.isEmpty else { return }
         if let i = chats.firstIndex(where: { $0.id == id }) { chats[i] = c } else { chats.insert(c, at: 0) }
         chats = Array(chats.sorted { $0.updated > $1.updated }.prefix(200))
@@ -3577,6 +3638,24 @@ final class PlannerAgent: ObservableObject {
         chats.removeAll { $0.id == c.id }
         write()
         if chat.id == c.id { chat = Chat() }
+        if quick.id == c.id { quick = Chat() }
+    }
+
+    private func find(_ id: UUID) -> Chat? { chat.id == id ? chat : (chats.first(where: { $0.id == id }) ?? (quick.id == id ? quick : nil)) }
+
+    // MARK: chat rapida
+
+    func newQuick() { quick = Chat(); quickText = "" }
+    // Dopo un quarto d'ora si riparte da capo; la chat di prima resta nella barra laterale.
+    func freshQuick() {
+        if !quick.messages.isEmpty, !thinking.contains(quick.id), Date().timeIntervalSince(quick.updated) > 900 { quick = Chat() }
+    }
+    func sendQuick() {
+        let t = quickText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !thinking.contains(quick.id) else { return }
+        if hub?.api.connected != true || hub?.api.model.isEmpty != false { hub?.quick.hide(); NSApp.activate(ignoringOtherApps: true) }
+        quickText = ""
+        push(t, quick.id)
     }
 
     func rename(_ c: Chat, _ t: String) {
@@ -3599,8 +3678,8 @@ final class PlannerAgent: ObservableObject {
     }
 
     // Ritocchi fatti direttamente nella scheda.
-    func edit(_ f: (inout Plan) -> Void) {
-        change(chat.id) { c in
+    func edit(_ id: UUID? = nil, _ f: (inout Plan) -> Void) {
+        change(id ?? chat.id) { c in
             guard var p = c.plan, !p.sent else { return }
             f(&p)
             c.plan = p
@@ -3632,25 +3711,27 @@ final class PlannerAgent: ObservableObject {
     }
 
     private func draft(_ c: Chat) -> RegiaDraft? { c.plan?.draft(c.id, hub?.regia.folders ?? []) }
-    func start() { if let d = draft(chat) { hub?.regia.start(d) } }
+    func start(_ id: UUID? = nil) { if let c = find(id ?? chat.id), let d = draft(c) { hub?.regia.start(d) } }
     func keep() { if let d = draft(chat) { hub?.regia.keep(d) } }
     func panel() { if let d = draft(chat) { hub?.regia.edit(d) } }
 
     // MARK: conversazione
 
     func send() {
-        guard let hub = hub, !busy else { return }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        guard !busy, !t.isEmpty else { return }
+        text = ""
+        push(t, chat.id)
+    }
+
+    private func push(_ t: String, _ id: UUID) {
+        guard let hub = hub else { return }
         guard hub.api.connected, !hub.api.model.isEmpty else {
             // Senza un modello collegato resta il pannello a mano.
             hub.regia.open(prompt: t)
-            text = ""
             return
         }
-        text = ""
         hub.regia.note = nil
-        let id = chat.id
         thinking.insert(id)
         change(id) { c in
             if c.title.isEmpty { c.title = String((t.components(separatedBy: "\n").first ?? t).prefix(60)) }
@@ -3666,6 +3747,10 @@ final class PlannerAgent: ObservableObject {
     private func answer(_ id: UUID, _ m: Message) {
         thinking.remove(id)
         change(id) { $0.messages.append(m); $0.updated = Date() }
+        // Hai chiuso il pannello prima della risposta: arriva come avviso.
+        if quick.id == id, hub?.quick.open == false, !(chat.id == id && hub?.store.agentOpen == true && NSApp.isActive) {
+            Toasts.shared.show(.init(title: "Plancia", text: m.text, stays: 12, open: { [weak self] in self?.hub?.quick.show() }))
+        }
     }
 
     // Dal motore dei workflow: la chat da cui è partito il lavoro racconta come va.
@@ -3675,16 +3760,16 @@ final class PlannerAgent: ObservableObject {
     }
 
     // Rifà l'ultima richiesta non riuscita.
-    func again() {
-        guard !busy, chat.messages.last?.failed == true else { return }
-        let id = chat.id
+    func again(_ which: UUID? = nil) {
+        let id = which ?? chat.id
+        guard !thinking.contains(id), find(id)?.messages.last?.failed == true else { return }
         thinking.insert(id)
         change(id) { $0.messages.removeLast() }
         if let c = chats.first(where: { $0.id == id }) { ask(c) } else { thinking.remove(id) }
     }
 
-    func cancel() {
-        let id = chat.id
+    func cancel(_ which: UUID? = nil) {
+        let id = which ?? chat.id
         guard thinking.contains(id) else { return }
         asks[id]?.resume(false)
         asks[id] = nil
@@ -3693,16 +3778,17 @@ final class PlannerAgent: ObservableObject {
         change(id) { $0.messages.append(Message(mine: false, text: "Fermata.")) }
     }
 
-    func reply(_ yes: Bool) {
-        guard let a = asks.removeValue(forKey: chat.id) else { return }
+    func reply(_ yes: Bool, _ id: UUID? = nil) {
+        guard let a = asks.removeValue(forKey: id ?? chat.id) else { return }
         a.resume(yes)
     }
 
     @MainActor private func confirm(_ id: UUID, _ title: String, _ detail: String, _ button: String) async -> Bool {
         await withCheckedContinuation { k in
             asks[id] = Ask(title: title, detail: detail, button: button) { k.resume(returning: $0) }
-            if self.chat.id != id || NSApp.isActive == false {
+            if !(self.quick.id == id && self.hub?.quick.open == true), self.chat.id != id || NSApp.isActive == false {
                 Toasts.shared.show(.init(title: "Plancia aspetta il tuo ok", text: title, stays: 15, open: { [weak self] in
+                    if self?.quick.id == id { self?.hub?.quick.show(); return }
                     guard let self = self, let c = self.chats.first(where: { $0.id == id }) else { return }
                     self.hub?.select(nil)
                     self.show(c)
@@ -3837,6 +3923,8 @@ final class PlannerAgent: ObservableObject {
             "server": hub.servers.map { s -> [String: Any] in
                 var x: [String: Any] = ["porte": s.ports, "comando": s.command, "progetto": s.project, "ram_mb": Int(s.rssMB)]
                 if let r = s.reason { x["si_puo_chiudere"] = r.text }
+                if let o = hub.instances.first(where: { $0.id == s.ownerID }) { x["aperto_da"] = o.title }
+                x["connessioni"] = s.clients
                 return x
             },
             "scrivanie": hub.desks.flatMap { $0.desks }.map { $0.number }
@@ -3995,6 +4083,8 @@ final class PlannerAgent: ObservableObject {
 
         case "apri":
             let v = s("valore")
+            // Dal pannello rapido potresti essere in un'altra app: Plancia viene davanti.
+            if quick.id == id, hub.quick.open { hub.quick.hide(); NSApp.activate(ignoringOtherApps: true) }
             switch s("cosa") {
             case "app":
                 guard let i = app(v) else { return ("Nessuna tab con questo nome", nil) }
@@ -8816,6 +8906,7 @@ struct SettingsView: View {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Impostazioni").font(.system(size: 16, weight: .semibold)).padding(.leading, 10).padding(.bottom, 14)
+                    tab(3, "slider.horizontal.3", "Generali")
                     tab(0, "key", "Modelli e API")
                     tab(1, "arrow.triangle.branch", "Regia")
                     tab(2, "rectangle.3.group", "Lavagna")
@@ -8828,7 +8919,7 @@ struct SettingsView: View {
                 Rectangle().fill(Color(white: 0.14)).frame(width: 1)
                 ScrollView {
                     Group {
-                        if page == 1 { RegiaSettings() } else if page == 2 { BoardSettings(api: api) } else { APISettings(api: api) }
+                        if page == 3 { GeneralSettings() } else if page == 1 { RegiaSettings() } else if page == 2 { BoardSettings(api: api) } else { APISettings(api: api) }
                     }
                     .padding(26)
                     .padding(.top, 6)
@@ -9097,6 +9188,791 @@ struct BoardSettings: View {
                     }
                 }
             }
+        }
+    }
+}
+
+// MARK: - Un solo server per progetto
+
+// Codex e Claude chiedono qui prima di ogni comando. Se il comando avvia un server di sviluppo e in quella
+// cartella ce n'è già uno uguale, il comando non parte e chi lo voleva riceve l'indirizzo da usare.
+// Nel dubbio si lascia passare: ai doppioni pensa Plancia dopo.
+enum Guardia {
+    // Un server di sviluppo: stesso strumento, stessa cartella e stessa configurazione sono lo stesso server.
+    struct Key: Hashable { var tool: String; var variant: String; var dir: String }
+    struct Live { var key: Key; var pid: Int32; var port: Int?; var age: Int; var tree: [Int32] }
+
+    private static let tools: [(String, String)] = [
+        ("ng serve", "(^|[\\s/])ng(\\.js)?\\s+(serve|dev)\\b"),
+        ("vite", "(^|[\\s/])vite(\\.js)?(?=\\s|$)(?!\\s+(build|preview|optimize))"),
+        ("next dev", "(^|[\\s/])next(/dist/bin/next)?\\s+dev\\b|(^|[\\s/])next-server\\b"),
+        ("wrangler dev", "(^|[\\s/])wrangler\\S*\\s+(pages\\s+)?dev\\b"),
+        ("expo start", "(^|[\\s/])expo(/bin/cli)?\\s+start\\b"),
+        ("astro dev", "(^|[\\s/])astro\\S*\\s+dev\\b"),
+        ("nuxt dev", "(^|[\\s/])nux[ti]\\S*\\s+dev\\b"),
+        ("webpack serve", "(^|[\\s/])webpack\\S*\\s+serve\\b|webpack-dev-server"),
+        ("react-scripts start", "react-scripts(\\S*/start\\.js|\\S*\\s+start\\b)"),
+        ("vue serve", "vue-cli-service\\S*\\s+serve\\b"),
+        ("storybook", "(^|[\\s/])storybook\\S*\\s+dev\\b"),
+        ("django", "manage\\.py\\s+runserver\\b"),
+        ("rails", "(^|[\\s/])rails\\s+s(erver)?\\b")
+    ]
+
+    static func tool(_ cmd: String) -> String? { tools.first(where: { cmd.range(of: $0.1, options: .regularExpression) != nil })?.0 }
+
+    // Porta, host e simili non contano. Contano le opzioni che cambiano cosa viene servito.
+    static func variant(_ words: [String]) -> String {
+        let short = ["-c": "--config", "-e": "--env"], keep: Set<String> = ["--config", "--env", "--configuration", "--project", "--mode"]
+        var out: [String] = []
+        for (n, w) in words.enumerated() {
+            let p = w.split(separator: "=", maxSplits: 1).map(String.init)
+            guard let k = p.first.map({ short[$0] ?? $0 }), keep.contains(k) else { continue }
+            if p.count > 1 { out.append(k + "=" + p[1]) } else if n + 1 < words.count { out.append(k + "=" + words[n + 1]) }
+        }
+        return out.sorted().joined(separator: " ")
+    }
+
+    static func real(_ p: String) -> String { URL(fileURLWithPath: p).resolvingSymlinksInPath().standardizedFileURL.path }
+
+    // MARK: leggere un comando di shell
+
+    // Divide in comandi semplici rispettando virgolette, commenti e testi <<EOF: «rg 'ng serve'» non è un avvio.
+    static func split(_ text: String) -> [[String]] {
+        var out: [[String]] = [], words: [String] = [], cur = "", has = false
+        let c = Array(text)
+        var i = 0, heredocs: [String] = []
+        func word() { if has { words.append(cur) }; cur = ""; has = false }
+        func end() { word(); if !words.isEmpty { out.append(words) }; words = [] }
+        while i < c.count {
+            let ch = c[i]
+            switch ch {
+            case "\\":
+                if i + 1 < c.count { if c[i + 1] != "\n" { cur.append(c[i + 1]); has = true }; i += 1 }
+            case "'":
+                has = true
+                i += 1
+                while i < c.count, c[i] != "'" { cur.append(c[i]); i += 1 }
+            case "\"":
+                has = true
+                i += 1
+                while i < c.count, c[i] != "\"" {
+                    if c[i] == "\\", i + 1 < c.count, "\"\\$`".contains(c[i + 1]) { i += 1 }
+                    cur.append(c[i]); i += 1
+                }
+            case "#" where !has:
+                while i + 1 < c.count, c[i + 1] != "\n" { i += 1 }
+            case "<" where i + 1 < c.count && c[i + 1] == "<" && !(i + 2 < c.count && c[i + 2] == "<"):
+                word()
+                i += 2
+                if i < c.count, c[i] == "-" { i += 1 }
+                while i < c.count, c[i] == " " { i += 1 }
+                var mark = ""
+                while i < c.count, !" \n;&|<>)".contains(c[i]) { if !"'\"\\".contains(c[i]) { mark.append(c[i]) }; i += 1 }
+                if !mark.isEmpty { heredocs.append(mark) }
+                continue
+            case ">", "<":
+                // Le redirezioni e il loro file non fanno parte del comando.
+                if has, cur.allSatisfy({ $0.isNumber }) { cur = ""; has = false }
+                word()
+                i += 1
+                while i < c.count, ">&| ".contains(c[i]) { i += 1 }
+                while i < c.count, !" \n;&|()".contains(c[i]) { i += 1 }
+                continue
+            case "\n":
+                end()
+                while let m = heredocs.first {
+                    heredocs.removeFirst()
+                    var line = ""
+                    i += 1
+                    while i < c.count {
+                        if c[i] == "\n" { if line.trimmingCharacters(in: .whitespaces) == m { break }; line = "" } else { line.append(c[i]) }
+                        i += 1
+                    }
+                }
+            case ";", "&", "|", "(", ")", "`":
+                if ch == "&", i + 1 < c.count, c[i + 1] == ">" { i += 1; continue }      // &> file
+                end()
+            case " ", "\t", "\r": word()
+            default: cur.append(ch); has = true
+            }
+            i += 1
+        }
+        end()
+        return out
+    }
+
+    private static func scripts(_ dir: String) -> [String: String]? {
+        guard let d = FileManager.default.contents(atPath: dir + "/package.json"), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+        return o["scripts"] as? [String: String] ?? [:]
+    }
+
+    // Codex non dice in quale sottocartella lancia il comando: se una sola può averlo, è quella.
+    private static func place(_ dir: String, _ fits: ([String: String]) -> Bool) -> String? {
+        if let s = scripts(dir), fits(s) { return dir }
+        let fm = FileManager.default
+        var found: [String] = []
+        func look(_ d: String, _ depth: Int) {
+            for n in ((try? fm.contentsOfDirectory(atPath: d)) ?? []).sorted() where !n.hasPrefix(".") && !["node_modules", "dist", "build", "output", "tmp"].contains(n) {
+                let p = d + "/" + n
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue else { continue }
+                if let s = scripts(p), fits(s) { found.append(p) }
+                if depth > 1 { look(p, depth - 1) }
+            }
+        }
+        look(dir, 2)
+        return found.count == 1 ? found[0] : nil
+    }
+
+    // I server che il comando avvierebbe. `fresh` = la persona ne ha chiesto uno in più.
+    static func asks(_ text: String, in start: String, depth: Int = 0) -> (keys: [Key], fresh: Bool) {
+        var dir: String? = start
+        var out: [Key] = [], fresh = false
+        func move(_ to: String) -> String? {
+            var t = to
+            if t == "~" || t.hasPrefix("~/") { t = NSHomeDirectory() + t.dropFirst() }
+            t = t.replacingOccurrences(of: "${HOME}", with: NSHomeDirectory()).replacingOccurrences(of: "$HOME", with: NSHomeDirectory())
+            if t.contains("$") || t == "-" { return nil }
+            if t.hasPrefix("/") { return t }
+            guard let d = dir else { return nil }
+            let p = d + "/" + t
+            // La cartella di partenza potrebbe essere già quella: «cd app» detto da dentro il repository.
+            return FileManager.default.fileExists(atPath: p) ? p : nil
+        }
+        for var w in split(text) {
+            if w[0] == "cd" || w[0] == "pushd" { dir = w.count > 1 ? move(w[1]) : NSHomeDirectory(); continue }
+            // Assegnazioni e programmi che ne lanciano un altro.
+            var moved = true
+            while moved, let f = w.first {
+                moved = false
+                let name = (f as NSString).lastPathComponent
+                if f.range(of: "^[A-Za-z_][A-Za-z0-9_]*=", options: .regularExpression) != nil {
+                    if f == "PLANCIA_SERVER=nuovo" { fresh = true }
+                    w.removeFirst(); moved = true
+                } else if ["nohup", "exec", "env", "time", "command", "npx", "bunx", "setsid", "caffeinate", "then", "do", "else", "if", "!", "{"].contains(name) {
+                    w.removeFirst()
+                    while let x = w.first, x.hasPrefix("-") { w.removeFirst() }
+                    moved = true
+                } else if ["fnox", "mise", "doppler", "dotenv"].contains(name), let k = w.firstIndex(of: "--") {
+                    w.removeFirst(k + 1); moved = true
+                } else if ["timeout", "gtimeout", "nice"].contains(name) {
+                    w.removeFirst()
+                    while let x = w.first, x.hasPrefix("-") || x.first?.isNumber == true { w.removeFirst() }
+                    moved = true
+                }
+            }
+            guard let f = w.first, let here = dir else { continue }
+            let name = (f as NSString).lastPathComponent
+            if ["sh", "bash", "zsh"].contains(name), let k = w.firstIndex(where: { $0.range(of: "^-[a-z]*c$", options: .regularExpression) != nil }), k + 1 < w.count {
+                if depth < 3 { let r = asks(w[k + 1], in: here, depth: depth + 1); out += r.keys; fresh = fresh || r.fresh }
+                continue
+            }
+            if ["npm", "pnpm", "yarn", "bun"].contains(name) {
+                var l = Array(w.dropFirst()), at: String? = here
+                var n = 0
+                while n < l.count, l[n] != "--" {
+                    if ["--prefix", "-C", "--dir", "--cwd"].contains(l[n]), n + 1 < l.count { at = move(l[n + 1]); l.removeSubrange(n...(n + 1)); continue }
+                    if l[n].hasPrefix("--prefix=") || l[n].hasPrefix("--cwd=") { at = move(String(l[n].split(separator: "=", maxSplits: 1).last ?? "")); l.remove(at: n); continue }
+                    n += 1
+                }
+                while let x = l.first, x.hasPrefix("-") { l.removeFirst() }
+                if ["exec", "dlx", "x"].contains(l.first ?? "") {
+                    l.removeFirst()
+                    if l.first == "--" { l.removeFirst() }
+                    if let k = direct(l, at) { out.append(k) }
+                    continue
+                }
+                if ["run", "run-script"].contains(l.first ?? "") { l.removeFirst(); while let x = l.first, x.hasPrefix("-") { l.removeFirst() } }
+                guard let script = l.first, let a = at, depth < 3, let p = place(a, { $0[script] != nil }), let body = scripts(p)?[script] else { continue }
+                let extra = l.dropFirst().filter { $0 != "--" }.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+                out += asks(body + " " + extra, in: p, depth: depth + 1).keys
+                continue
+            }
+            if let k = direct(w, here) { out.append(k) }
+        }
+        return (out, fresh)
+    }
+
+    private static func direct(_ w: [String], _ dir: String?) -> Key? {
+        guard let d = dir, let f = w.first else { return nil }
+        let name = (f as NSString).lastPathComponent
+        // Il primo termine è lo strumento, oppure un interprete che lo esegue: «which ng serve» non avvia niente.
+        let runs = ["node", "python", "python3", "bundle"].contains(name)
+        let l = runs ? Array(w.dropFirst().drop(while: { $0.hasPrefix("-") || $0 == "exec" })) : [name] + w.dropFirst()
+        guard let head = l.first, let t = tool(l.joined(separator: " ")),
+              let r = tools.first(where: { $0.0 == t }).flatMap({ l.joined(separator: " ").range(of: $0.1, options: .regularExpression) }),
+              l.joined(separator: " ").distance(from: l.joined(separator: " ").startIndex, to: r.lowerBound) < head.count else { return nil }
+        if w.contains("--help") || w.contains("--version") { return nil }
+        let isNode = !["django", "rails"].contains(t)
+        guard let p = isNode ? place(d, { _ in true }) : d else { return nil }
+        return Key(tool: t, variant: variant(w), dir: real(p))
+    }
+
+    // MARK: cosa è già acceso
+
+    static func live(_ rows: [PSRow], ports given: [Int32: Set<Int>]? = nil, dirs known: [Int32: String]? = nil) -> [Live] {
+        let shells: Set<String> = ["sh", "bash", "zsh", "npm", "pnpm", "yarn", "bun", "rg", "grep", "ps", "tail", "sed", "awk", "login", "codex", "claude", "lsof", "pgrep", "env", "timeout"]
+        var hit: [Int32: (PSRow, String)] = [:]
+        for r in rows {
+            guard let f = r.command.split(separator: " ").first, !shells.contains((String(f) as NSString).lastPathComponent), !r.command.hasPrefix("npm "), !isAppInternal(r.command),
+                  let t = tool(r.command) else { continue }
+            hit[r.pid] = (r, t)
+        }
+        if hit.isEmpty { return [] }
+        let parent = Dictionary(rows.map { ($0.pid, $0.ppid) }, uniquingKeysWith: { a, _ in a })
+        // Uno strumento può avere più processi suoi, uno dentro l'altro: vale il più esterno.
+        let tops = hit.filter { pid, v in
+            var p = parent[pid] ?? 0, n = 0
+            while p > 1, n < 40 { if hit[p]?.1 == v.1 { return false }; p = parent[p] ?? 0; n += 1 }
+            return true
+        }
+        var kids: [Int32: [Int32]] = [:]
+        for r in rows { kids[r.ppid, default: []].append(r.pid) }
+        func tree(_ root: Int32) -> [Int32] {
+            var l = [root], i = 0
+            while i < l.count, l.count < 2000 { l += kids[l[i]] ?? []; i += 1 }
+            return l
+        }
+        let list = tops.keys.map { String($0) }.joined(separator: ",")
+        let dirs = known ?? fields(["-a", "-d", "cwd", "-F", "pn", "-p", list]).mapValues { $0.first ?? "" }
+        let ports = given ?? fields(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"]).mapValues { Set($0.compactMap { Int($0.split(separator: ":").last ?? "") }) }
+        return tops.values.compactMap { r, t in
+            guard let d = dirs[r.pid], d.hasPrefix("/") else { return nil }
+            let words = r.command.split(separator: " ").map(String.init), all = tree(r.pid)
+            var open = Set<Int>()
+            for p in all { open.formUnion(ports[p] ?? []) }
+            var port: Int?
+            for (n, w) in words.enumerated() where w == "--port" || w == "-p" || w.hasPrefix("--port=") {
+                port = Int(w.hasPrefix("--port=") ? String(w.dropFirst(7)) : (n + 1 < words.count ? words[n + 1] : ""))
+            }
+            if port == nil || !open.contains(port!) { port = [4200, 5173, 3000, 8787, 8081].first(where: { open.contains($0) }) ?? open.filter { !(9229...9250).contains($0) }.min() }
+            return Live(key: Key(tool: t, variant: variant(words), dir: real(d)), pid: r.pid, port: port, age: r.age, tree: all)
+        }
+        .sorted { $0.age > $1.age }
+    }
+
+    private static func fields(_ args: [String]) -> [Int32: [String]] {
+        var out: [Int32: [String]] = [:], cur: Int32 = 0
+        for line in (runTool("/usr/sbin/lsof", args, timeout: 5) ?? "").split(separator: "\n") {
+            if line.first == "p" { cur = Int32(line.dropFirst()) ?? 0 } else if line.first == "n" { out[cur, default: []].append(String(line.dropFirst())) }
+        }
+        return out
+    }
+
+    // MARK: la risposta
+
+    static func verdict(_ cmd: String, _ dir: String, _ running: () -> [Live], _ starting: (Key) -> Bool) -> (text: String, live: Live?, key: Key)? {
+        let a = asks(cmd, in: dir)
+        guard !a.fresh, let first = a.keys.first else { return nil }
+        let on = running()
+        for k in a.keys {
+            guard let l = on.first(where: { $0.key == k }) else { continue }
+            // Lo sta riavviando: prima chiude quello acceso, poi ne avvia uno.
+            if cmd.range(of: "\\b(kill|pkill|killall|fuser)\\b", options: .regularExpression) != nil {
+                let said = cmd.components(separatedBy: CharacterSet.decimalDigits.inverted)
+                if cmd.contains("pkill") || cmd.contains("killall") || said.contains(String(l.pid)) || l.port.map({ said.contains(String($0)) }) == true || l.tree.contains(where: { said.contains(String($0)) }) { continue }
+            }
+            return (text(k, l), l, k)
+        }
+        if starting(first) { return (text(first, nil), nil, first) }
+        return nil
+    }
+
+    static func text(_ k: Key, _ l: Live?) -> String {
+        let what = "Plancia: per questa cartella (\(k.dir)) "
+        let rest = " Non avviarne un altro su un'altra porta: è condiviso fra Codex, Claude e la persona, e mostra già le modifiche ai file."
+            + " Non chiuderlo quando hai finito."
+        let more = l.map { " Se non risponde, riavvialo in un solo comando: kill \($0.pid) && <il comando di avvio>\($0.port.map { ", sulla stessa porta \($0)" } ?? "")." } ?? ""
+        let own = " Solo se la persona ha chiesto espressamente un secondo server, anteponi PLANCIA_SERVER=nuovo al comando."
+        if let l = l, let p = l.port { return what + "c'è già un server acceso (\(k.tool)): usa http://localhost:\(p)." + rest + more + own }
+        return what + "un server (\(k.tool)) si sta già avviando\(l.map { ", processo \($0.pid)" } ?? ""): aspetta qualche secondo, poi trova la porta con lsof -nP -iTCP -sTCP:LISTEN e usa quella." + rest + own
+    }
+
+    // MARK: collegamento
+
+    private static var folder: URL { Bridge.folder }
+    static var on: Bool { UserDefaults.standard.bool(forKey: "solo.on") }
+
+    private struct Start: Codable { var tool: String; var variant: String; var dir: String; var chat: String; var at: Date }
+    struct Stop: Codable { var who: String; var tool: String; var dir: String; var port: Int?; var at: Date }
+
+    // Chiamato da Codex e Claude Code prima di un comando. Senza risposta il comando parte come sempre.
+    static func answer(_ who: String) -> Never {
+        guard let o = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any],
+              let cwd = o["cwd"] as? String, let input = o["tool_input"] as? [String: Any] else { exit(0) }
+        let chat = o["session_id"] as? String ?? ""
+        var cmd = input["command"] as? String, dir = cwd
+        // L'anteprima di Claude avvia i server scritti in .claude/launch.json.
+        if (o["tool_name"] as? String ?? "").hasSuffix("preview_start"), let n = input["name"] as? String {
+            guard let d = FileManager.default.contents(atPath: cwd + "/.claude/launch.json"), let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  let c = (j["configurations"] as? [[String: Any]])?.first(where: { $0["name"] as? String == n }), let exe = c["runtimeExecutable"] as? String else { exit(0) }
+            cmd = ([exe] + (c["runtimeArgs"] as? [String] ?? [])).joined(separator: " ")
+            if let sub = c["cwd"] as? String { dir = sub.hasPrefix("/") ? sub : cwd + "/" + sub }
+        }
+        guard let line = cmd else { exit(0) }
+        // Due chat che partono nello stesso istante: una alla volta.
+        let lock = Darwin.open(folder.appendingPathComponent("avvii.lock").path, O_CREAT | O_RDWR, 0o600)
+        if lock >= 0 { flock(lock, LOCK_EX) }
+        let file = folder.appendingPathComponent("avvii")
+        var recent = ((try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Start].self, from: $0) } ?? []).filter { Date().timeIntervalSince($0.at) < 20 }
+        let v = verdict(line, dir, { live(readProcesses()) }) { k in
+            recent.contains { $0.tool == k.tool && $0.variant == k.variant && $0.dir == k.dir && $0.chat != chat }
+        }
+        guard let no = v else {
+            let new = asks(line, in: dir).keys
+            if !new.isEmpty {
+                recent += new.map { Start(tool: $0.tool, variant: $0.variant, dir: $0.dir, chat: chat, at: Date()) }
+                try? JSONEncoder().encode(recent).write(to: file, options: .atomic)
+            }
+            exit(0)
+        }
+        let s = Stop(who: who, tool: no.key.tool, dir: no.key.dir, port: no.live?.port, at: Date())
+        try? JSONEncoder().encode(s).write(to: folder.appendingPathComponent("fermato-" + UUID().uuidString), options: .atomic)
+        let out: [String: Any] = ["hookSpecificOutput": ["hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": no.text]]
+        if let d = try? JSONSerialization.data(withJSONObject: out, options: [.withoutEscapingSlashes]) { FileHandle.standardOutput.write(d) }
+        exit(0)
+    }
+
+    // Cosa è stato fermato dall'ultima volta.
+    static func stops() -> [Stop] {
+        let fm = FileManager.default
+        return ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("fermato-") }.compactMap { f in
+            let u = folder.appendingPathComponent(f)
+            defer { try? fm.removeItem(at: u) }
+            return (try? Data(contentsOf: u)).flatMap { try? JSONDecoder().decode(Stop.self, from: $0) }
+        }
+    }
+
+    private static var script: URL { folder.appendingPathComponent("guardia.sh") }
+
+    // Quasi tutti i comandi si fermano al grep, senza avviare Plancia.
+    static func writeScript() {
+        guard let exe = Bundle.main.executablePath else { return }
+        let q = "'" + exe.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let t = """
+        #!/bin/sh
+        # Scritto da Plancia: un solo server per progetto. Se qualcosa non va, il comando parte lo stesso.
+        d=$(dirname "$0")
+        : > "$d/visto-$1" 2>/dev/null
+        t=$(cat)
+        printf '%s' "$t" | /usr/bin/grep -Eq 'start|serve|vite|preview|rails|(npm|pnpm|yarn|bun) |(next|wrangler|astro|nuxt|nuxi|storybook)[^ ]* +(pages +)?dev' || exit 0
+        [ -x \(q) ] || exit 0
+        printf '%s' "$t" | \(q) --guardia "$1"
+        exit 0
+
+        """
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if (try? String(contentsOf: script, encoding: .utf8)) != t { try? t.write(to: script, atomically: true, encoding: .utf8) }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    }
+
+    // L'app ha già usato il controllo da quando è attivo.
+    static func seen(_ who: String) -> Bool { FileManager.default.fileExists(atPath: folder.appendingPathComponent("visto-" + who).path) }
+
+    // Aggiunge o toglie la nostra voce, lasciando com'è tutto il resto del file. Restituisce il problema, se c'è.
+    static func connect(_ on: Bool, codexHomes: [String], claudeHomes: [String]) -> String? {
+        let fm = FileManager.default
+        if on { writeScript(); for w in ["codex", "claude"] { try? fm.removeItem(at: folder.appendingPathComponent("visto-" + w)) } }
+        for (path, who) in codexHomes.map({ ($0 + "/hooks.json", "codex") }) + claudeHomes.map({ ($0 + "/settings.json", "claude") }) {
+            let file = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            let data = fm.contents(atPath: file)
+            var o: [String: Any] = [:]
+            if let d = data, !d.isEmpty {
+                guard let x = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return "Non riesco a leggere " + file + ": non l'ho toccato." }
+                o = x
+            } else if !on { continue }
+            guard let next = edit(o, on, who) else { return "In " + file + " la parte hooks ha una forma che non conosco: non l'ho toccato." }
+            if NSDictionary(dictionary: next).isEqual(to: o) { continue }
+            let mode = (try? fm.attributesOfItem(atPath: file))?[.posixPermissions] ?? NSNumber(value: 0o600)
+            if data != nil, !fm.fileExists(atPath: file + ".prima-di-plancia") { try? fm.copyItem(atPath: file, toPath: file + ".prima-di-plancia") }
+            do {
+                try fm.createDirectory(atPath: (file as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                try JSONSerialization.data(withJSONObject: next, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]).write(to: URL(fileURLWithPath: file), options: .atomic)
+                try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: file)
+            } catch { return error.localizedDescription }
+        }
+        return nil
+    }
+
+    static func edit(_ o: [String: Any], _ on: Bool, _ who: String) -> [String: Any]? {
+        var o = o
+        if let h = o["hooks"], !(h is [String: Any]) { return nil }
+        var hooks = o["hooks"] as? [String: Any] ?? [:]
+        if let p = hooks["PreToolUse"], !(p is [[String: Any]]) { return nil }
+        var pre = (hooks["PreToolUse"] as? [[String: Any]] ?? []).compactMap { g -> [String: Any]? in
+            guard let l = g["hooks"] as? [[String: Any]] else { return g }
+            let rest = l.filter { !(($0["command"] as? String ?? "").contains("/guardia.sh")) }
+            if rest.count == l.count { return g }
+            var x = g
+            x["hooks"] = rest
+            return rest.isEmpty ? nil : x
+        }
+        if on {
+            let cmd = "'" + script.path.replacingOccurrences(of: "'", with: "'\\''") + "' " + who
+            pre.append(["matcher": who == "codex" ? "^Bash$" : "^(Bash|.*preview_start)$", "hooks": [["type": "command", "command": cmd, "timeout": 10, "statusMessage": "Plancia: controllo i server"] as [String: Any]]])
+        }
+        if pre.isEmpty { hooks["PreToolUse"] = nil } else { hooks["PreToolUse"] = pre }
+        if hooks.isEmpty { o["hooks"] = nil } else { o["hooks"] = hooks }
+        return o
+    }
+}
+
+// Un interruttore solo, nel pannello dei server e nelle impostazioni.
+struct SoloRow: View {
+    @EnvironmentObject var hub: Hub
+    var compact = false
+    @AppStorage("solo.on") private var on = false
+    @State private var busy = false
+    @State private var error: String?
+
+    private var detail: String {
+        if let e = error { return e }
+        if !on { return "Prima di avviarne uno, Codex e Claude chiedono a Plancia: se c'è già, usano quello." }
+        if !Guardia.seen("codex") { return (Guardia.seen("claude") ? "Attivo in Claude. In" : "In") + " Codex manca un tuo ok: Impostazioni, Hooks, approva quello di Plancia." }
+        if !Guardia.seen("claude") { return "Attivo in Codex. In Claude parte al prossimo comando." }
+        return "Codex e Claude condividono lo stesso. I doppioni fermi da 3 minuti si chiudono da soli."
+    }
+
+    var body: some View {
+        let sw = SettingsSwitch(on: Binding(get: { on }, set: { v in
+            busy = true
+            hub.setSolo(v) { busy = false; error = $0 }
+        })).disabled(busy)
+        if compact {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Un solo server per progetto").font(.system(size: 12.5, weight: .medium))
+                    Text(detail).font(.system(size: 11)).foregroundColor(error != nil || (on && !Guardia.seen("codex")) ? Theme.amber : Theme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                sw
+            }
+            .padding(.horizontal, 18).padding(.vertical, 12)
+        } else {
+            SettingsRow(title: "Un solo server per progetto", detail: detail, last: true) { sw }
+        }
+    }
+}
+
+// MARK: - Chat rapida: sale dal basso sopra qualunque app
+
+final class QuickChat {
+    private weak var hub: Hub?
+    private var panel: Panel?
+    private var key: EventHotKeyRef?
+    private var handler: EventHandlerRef?
+    private var height: CGFloat = 64
+    private var sliding = false
+    private(set) var open = false
+    private static let signature: OSType = 0x504C_4E51     // "PLNQ"
+    static let width: CGFloat = 620
+
+    static let keys: [(name: String, code: Int, mods: Int)] = [
+        ("Nessuna", 0, 0), ("⌘⇧Spazio", kVK_Space, cmdKey | shiftKey), ("⌥Spazio", kVK_Space, optionKey), ("⌃Spazio", kVK_Space, controlKey), ("⌘J", kVK_ANSI_J, cmdKey), ("⌘⇧P", kVK_ANSI_P, cmdKey | shiftKey)
+    ]
+    static var choice: Int { let n = UserDefaults.standard.object(forKey: "quick.key") as? Int ?? 1; return keys.indices.contains(n) ? n : 1 }
+
+    init(hub: Hub) { self.hub = hub }
+
+    // Registra la scorciatoia scelta. Falso se la usa già un'altra app.
+    @discardableResult func bind() -> Bool {
+        if let k = key { UnregisterEventHotKey(k); key = nil }
+        guard QuickChat.choice > 0 else { return true }
+        if handler == nil {
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
+                guard let event = event, let data = data else { return OSStatus(eventNotHandledErr) }
+                var id = EventHotKeyID()
+                let st = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                guard st == noErr, id.signature == QuickChat.signature else { return OSStatus(eventNotHandledErr) }
+                let me = Unmanaged<QuickChat>.fromOpaque(data).takeUnretainedValue()
+                DispatchQueue.main.async { me.toggle() }
+                return noErr
+            }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        }
+        let k = QuickChat.keys[QuickChat.choice]
+        let st = RegisterEventHotKey(UInt32(k.code), UInt32(k.mods), EventHotKeyID(signature: QuickChat.signature, id: 1), GetApplicationEventTarget(), 0, &key)
+        if st != noErr { print("[rapida] scorciatoia non disponibile", st) }
+        return st == noErr
+    }
+
+    func toggle() { open ? hide() : show() }
+
+    private func target(_ s: NSScreen?) -> NSRect {
+        let f = (s ?? NSScreen.main)?.visibleFrame ?? .zero
+        return NSRect(x: (f.midX - QuickChat.width / 2).rounded(), y: f.minY + 20, width: QuickChat.width, height: height)
+    }
+    private var screen: NSScreen?
+    private var watches: [Any] = []
+    private var change: NSObjectProtocol?
+
+    // Si chiude con un clic fuori o cambiando app, non quando perde il fuoco per un attimo.
+    private func watch() {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, me = ProcessInfo.processInfo.processIdentifier
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in self?.hide() }) { watches.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] e in
+            if let p = self?.panel, e.window !== p, !(e.window is Toasts.Toast) { self?.hide() }
+            return e
+        }) { watches.append(m) }
+        change = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            // Tornare all'app da cui sei partito non conta come cambiarla.
+            guard let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, a.processIdentifier != front, a.processIdentifier != me else { return }
+            self?.hide()
+        }
+    }
+    private func unwatch() {
+        for m in watches { NSEvent.removeMonitor(m) }
+        watches = []
+        if let c = change { NSWorkspace.shared.notificationCenter.removeObserver(c); change = nil }
+    }
+
+    func show() {
+        guard let hub = hub, !open else { return }
+        open = true
+        hub.agent.freshQuick()
+        if panel == nil {
+            let p = Panel(contentRect: NSRect(x: 0, y: 0, width: QuickChat.width, height: height), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.level = .statusBar
+            p.hidesOnDeactivate = false
+            p.isReleasedWhenClosed = false
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            p.leave = { [weak self] in self?.hide() }
+            let view = QuickView(agent: hub.agent, regia: hub.regia, close: { [weak self] in self?.hide() }) { [weak self] h in self?.fit(h) }
+            p.contentView = Pressable(rootView: view.environmentObject(hub).environmentObject(hub.store).environment(\.colorScheme, .dark))
+            panel = p
+        }
+        guard let p = panel else { return }
+        screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        let to = target(screen)
+        var from = to
+        from.origin.y -= min(to.height, 160) + 30
+        p.setFrame(from, display: true)
+        p.alphaValue = 0
+        p.makeKeyAndOrderFront(nil)
+        sliding = true
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.01 : 0.34
+            c.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+            p.animator().setFrame(to, display: true)
+            p.animator().alphaValue = 1
+        }, completionHandler: { [weak self] in
+            guard let self = self, self.open else { return }
+            self.sliding = false
+            self.settle()
+        })
+        hub.agent.quickFocus += 1
+        watch()
+    }
+
+    func hide() {
+        guard open, let p = panel else { return }
+        open = false
+        unwatch()
+        sliding = true
+        var away = p.frame
+        away.origin.y -= min(away.height, 160) + 30
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = 0.2
+            c.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            p.animator().setFrame(away, display: true)
+            p.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in if self?.open == false { p.orderOut(nil) } })
+    }
+
+    // Cresce verso l'alto con la risposta.
+    private func fit(_ h: CGFloat) {
+        guard h > 20, abs(h - height) > 0.5 else { return }
+        height = h
+        settle()
+    }
+    private func settle() {
+        guard open, !sliding, let p = panel else { return }
+        let to = target(screen)
+        if p.frame != to { p.setFrame(to, display: true); p.invalidateShadow() }
+    }
+
+    final class Panel: NSPanel {
+        var leave: (() -> Void)?
+        override var canBecomeKey: Bool { true }
+        override var canBecomeMain: Bool { false }
+        override func cancelOperation(_ sender: Any?) { leave?() }
+    }
+}
+
+private struct QuickHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+private struct ThreadHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+struct QuickView: View {
+    @ObservedObject var agent: PlannerAgent
+    @ObservedObject var regia: Regia
+    @EnvironmentObject var hub: Hub
+    @EnvironmentObject var store: Store
+    let close: () -> Void
+    let fit: (CGFloat) -> Void
+    @FocusState private var focus: Bool
+    @State private var tall: CGFloat = 0
+
+    private var id: UUID { agent.quick.id }
+    private var busy: Bool { agent.thinking.contains(id) }
+
+    private func enter() {
+        close()
+        NSApp.activate(ignoringOtherApps: true)
+        if hub.activeID != nil { hub.select(nil) }
+        hub.showSettings = false
+        agent.show(agent.quick)
+    }
+
+    private func line(_ m: PlannerAgent.Message) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            if m.mine { Spacer(minLength: 70) }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array((m.did ?? []).enumerated()), id: \.offset) { _, x in
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundColor(Theme.lime)
+                        Text(x.prefix(1).uppercased() + x.dropFirst()).font(.system(size: 12)).foregroundColor(UI.muted)
+                    }
+                }
+                Text(AgentPage.rich(m.text)).font(.system(size: 13)).lineSpacing(2).foregroundColor(m.failed ? Theme.amber : UI.fg)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if m.failed, m.id == agent.quick.messages.last?.id, !busy { Button("Riprova") { agent.again(id) }.buttonStyle(UIButton()) }
+            }
+            .padding(.horizontal, m.mine ? 11 : 0).padding(.vertical, m.mine ? 7 : 0)
+            .background(RoundedRectangle(cornerRadius: 11).fill(m.mine ? UI.accent : .clear))
+            if !m.mine { Spacer(minLength: 30) }
+        }
+    }
+
+    private func box<C: View>(@ViewBuilder _ c: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 10) { c() }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(UI.border, lineWidth: 1).allowsHitTesting(false))
+    }
+
+    @ViewBuilder private func plan(_ d: PlannerAgent.Plan) -> some View {
+        let task = store.data.tasks.first(where: { $0.id == d.taskID })
+        box {
+            HStack(spacing: 8) {
+                if let p = store.data.projects.first(where: { $0.id == d.projectID }) { ProjectIcon(project: p, size: 16) }
+                Text(d.title.isEmpty ? "Nuova task" : d.title).font(.system(size: 13, weight: .semibold)).foregroundColor(UI.fg).lineLimit(1)
+                Spacer(minLength: 8)
+                if d.sent, let t = task { AgentLine(task: t) } else { ComboTrail(combo: Combo(name: "", steps: d.steps)) }
+            }
+            if !d.sent {
+                HStack(spacing: 8) {
+                    Button { agent.start(id) } label: { HStack(spacing: 6) { Image(systemName: "play.fill").font(.system(size: 9)); Text("Avvia") } }
+                        .buttonStyle(UIButton(look: .primary)).disabled(d.projectID == nil || d.steps.isEmpty || regia.repos(d.projectID).isEmpty)
+                    AutoToggle(on: d.auto ?? false) { v in agent.edit(id) { $0.auto = v } }
+                    Spacer()
+                    Button("Modifica") { enter() }.buttonStyle(UIButton(look: .ghost))
+                }
+                if d.projectID == nil { Text("Dimmi per quale progetto, oppure premi Modifica.").font(.system(size: 11)).foregroundColor(Theme.amber) }
+            }
+        }
+    }
+
+    private var talk: some View {
+        ScrollViewReader { r in
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(agent.quick.messages.suffix(14)) { line($0) }
+                    if let a = agent.asks[id] {
+                        box {
+                            Text(a.title).font(.system(size: 13, weight: .semibold)).foregroundColor(UI.fg)
+                            if !a.detail.isEmpty { Text(a.detail).font(.system(size: 12)).foregroundColor(UI.muted).fixedSize(horizontal: false, vertical: true) }
+                            HStack(spacing: 8) {
+                                Button(a.button) { agent.reply(true, id) }.buttonStyle(UIButton(look: .primary))
+                                Button("Annulla") { agent.reply(false, id) }.buttonStyle(UIButton())
+                            }
+                        }
+                    } else if busy {
+                        HStack(spacing: 9) { ProgressView().controlSize(.small); Text(agent.doing[id] ?? "Ci penso…").font(.system(size: 12.5)).foregroundColor(UI.muted) }
+                    } else if let d = agent.quick.plan { plan(d) }
+                    Color.clear.frame(height: 1).id("fine")
+                }
+                .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
+                .background(GeometryReader { g in Color.clear.preference(key: ThreadHeight.self, value: g.size.height) })
+            }
+            .frame(height: min(max(tall, 40), 400))
+            .onPreferenceChange(ThreadHeight.self) { h in
+                tall = h
+                DispatchQueue.main.async { r.scrollTo("fine", anchor: .bottom) }
+            }
+        }
+    }
+
+    var body: some View {
+        let empty = agent.quickText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(spacing: 0) {
+            if !agent.quick.messages.isEmpty {
+                HStack(spacing: 4) {
+                    Text(agent.quick.title).font(.system(size: 12, weight: .medium)).foregroundColor(UI.muted).lineLimit(1)
+                    Spacer()
+                    IconButton(symbol: "square.and.pencil", help: "Nuova chat", size: 12) { agent.newQuick(); focus = true }
+                    IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: "Continua in Plancia", size: 11) { enter() }
+                    IconButton(symbol: "xmark", help: "Chiudi (Esc)", size: 11) { close() }
+                }
+                .padding(.leading, 16).padding(.trailing, 8).frame(height: 38)
+                Rectangle().fill(UI.border).frame(height: 1)
+                talk
+            }
+            HStack(alignment: .bottom, spacing: 12) {
+                LogoMark().frame(width: 20, height: 20).padding(.bottom, 6)
+                TextField(agent.quick.messages.isEmpty ? "Chiedi o affida qualcosa a Plancia…" : "Rispondi…", text: $agent.quickText, axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 15)).foregroundColor(UI.fg).lineLimit(1...6)
+                    .focused($focus)
+                    .onSubmit { agent.sendQuick(); focus = true }
+                    .onExitCommand { close() }
+                    .padding(.bottom, 6)
+                Button { if busy { agent.cancel(id) } else { agent.sendQuick() } } label: {
+                    Image(systemName: busy ? "stop.fill" : "arrow.up").font(.system(size: busy ? 10 : 13, weight: .bold)).foregroundColor(.black)
+                        .frame(width: 32, height: 32).background(RoundedRectangle(cornerRadius: 9).fill(busy ? Color(white: 0.8) : Theme.lime.opacity(empty ? 0.35 : 1)))
+                }
+                .buttonStyle(.plain).disabled(empty && !busy).help(busy ? "Ferma" : "Invia (Invio)")
+            }
+            .padding(.leading, 18).padding(.trailing, 14).padding(.vertical, 14)
+        }
+        .frame(width: QuickChat.width)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(RoundedRectangle(cornerRadius: 18).fill(Color(white: 0.07)))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Color(white: 0.24), lineWidth: 1).allowsHitTesting(false))
+        .background(GeometryReader { g in Color.clear.preference(key: QuickHeight.self, value: g.size.height) })
+        .onPreferenceChange(QuickHeight.self) { h in DispatchQueue.main.async { fit(h) } }
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .onAppear { focus = true }
+        .onChange(of: agent.quickFocus) { _ in DispatchQueue.main.async { focus = true } }
+    }
+}
+
+struct GeneralSettings: View {
+    @EnvironmentObject var hub: Hub
+    @AppStorage("quick.key") private var key = 1
+    @State private var taken = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Generali").font(.system(size: 18, weight: .semibold))
+                Text("Chat rapida e server locali.").font(.system(size: 12)).foregroundColor(Theme.muted)
+            }
+            SettingsCard {
+                SettingsRow(title: "Chat rapida", detail: taken ? "Questa scorciatoia la usa già un'altra app: scegline una diversa." : "Sale dal basso sopra qualunque app. Esc la chiude.", last: true) {
+                    Picker("", selection: $key) { ForEach(QuickChat.keys.indices, id: \.self) { Text(QuickChat.keys[$0].name).tag($0) } }
+                        .labelsHidden().pickerStyle(.menu).frame(width: 140)
+                        .onChange(of: key) { _ in DispatchQueue.main.async { taken = !hub.quick.bind() } }
+                }
+            }
+            SettingsCard { SoloRow() }
         }
     }
 }
@@ -11374,6 +12250,8 @@ struct ServersPanel: View {
             }
 
             Rectangle().fill(Color(white: 0.16)).frame(height: 1).padding(.top, 10)
+            SoloRow(compact: true)
+            Rectangle().fill(Color(white: 0.16)).frame(height: 1)
             HStack(spacing: 10) {
                 Toggle(isOn: $hub.autoClean) {
                     Text("Pulizia automatica").font(.system(size: 12))
@@ -11485,6 +12363,12 @@ struct RootView: View {
 enum Entry {
     static func main() {
         if CommandLine.arguments.contains("--bridge") { Bridge.serve() }
+        if let n = CommandLine.arguments.firstIndex(of: "--guardia") { Guardia.answer(CommandLine.arguments.dropFirst(n + 1).first ?? "codex") }
+        // Una Plancia sola: la nuova prende il posto della vecchia. Chiuderla di netto lascia aperte le app che ospitava.
+        let me = ProcessInfo.processInfo.processIdentifier
+        let old = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0.processIdentifier != me }
+        for a in old { a.forceTerminate() }
+        for _ in 0..<20 where old.contains(where: { kill($0.processIdentifier, 0) == 0 }) { usleep(100_000) }
         PlanciaApp.main()
     }
 }
@@ -11520,6 +12404,7 @@ struct PlanciaApp: App {
             }
             CommandGroup(replacing: .newItem) {
                 Button("Nuova chat con Plancia") { hub.newTask() }.keyboardShortcut("n")
+                Button("Chat rapida" + (QuickChat.choice > 0 ? "  (\(QuickChat.keys[QuickChat.choice].name))" : "")) { hub.quick.toggle() }
                 Button("Cerca…") { hub.openSearch() }.keyboardShortcut("k")
                 Button("Aggiungi app…") { hub.addApp() }.keyboardShortcut("t")
                 Button("Sposta sullo schermo successivo") { hub.moveToNextScreen() }
